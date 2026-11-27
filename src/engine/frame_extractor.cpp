@@ -8,11 +8,12 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <vector>
 
-namespace zeroframe {
+namespace velodesk {
 namespace {
 
 struct MfScopeGuard final {
@@ -80,6 +81,7 @@ struct BufferLock1DGuard final {
 bool ExtractFirstFrameToJpeg(
     const std::wstring& videoPath,
     const std::wstring& outputJpegPath,
+    UINT maxWidth,
     float jpegQuality,
     std::wstring* outError) {
 
@@ -285,12 +287,40 @@ bool ExtractFirstFrameToJpeg(
         }
 
         hr = frame->Initialize(bag.Get());
-        if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
-        if (SUCCEEDED(hr)) {
-            WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGR;
-            hr = frame->SetPixelFormat(&fmt);
+
+        if (SUCCEEDED(hr) && maxWidth > 0 && width > maxWidth) {
+            // RAM/Disk optimization: downscale library preview thumbnails to maxWidth (e.g. 320px).
+            const UINT targetW = maxWidth;
+            const UINT targetH = std::max(1u, static_cast<UINT>((static_cast<uint64_t>(height) * targetW) / width));
+
+            ComPtr<IWICBitmap> srcBmp;
+            hr = wicFactory->CreateBitmapFromMemory(
+                width,
+                height,
+                GUID_WICPixelFormat32bppBGR,
+                writeStride,
+                writeStride * height,
+                writePtr,
+                &srcBmp);
+
+            ComPtr<IWICBitmapScaler> scaler;
+            if (SUCCEEDED(hr)) hr = wicFactory->CreateBitmapScaler(&scaler);
+            if (SUCCEEDED(hr)) hr = scaler->Initialize(srcBmp.Get(), targetW, targetH, WICBitmapInterpolationModeFant);
+            if (SUCCEEDED(hr)) hr = frame->SetSize(targetW, targetH);
+            if (SUCCEEDED(hr)) {
+                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGR;
+                hr = frame->SetPixelFormat(&fmt);
+            }
+            if (SUCCEEDED(hr)) hr = frame->WriteSource(scaler.Get(), nullptr);
+        } else {
+            if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
+            if (SUCCEEDED(hr)) {
+                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGR;
+                hr = frame->SetPixelFormat(&fmt);
+            }
+            if (SUCCEEDED(hr)) hr = frame->WritePixels(height, writeStride, writeStride * height, writePtr);
         }
-        if (SUCCEEDED(hr)) hr = frame->WritePixels(height, writeStride, writeStride * height, writePtr);
+
         if (SUCCEEDED(hr)) hr = frame->Commit();
         if (SUCCEEDED(hr)) hr = encoder->Commit();
         if (FAILED(hr)) {
@@ -328,4 +358,4 @@ bool ApplyDesktopWallpaper(const std::wstring& imagePath, std::wstring* outError
     return true;
 }
 
-}  // namespace zeroframe
+}  // namespace velodesk

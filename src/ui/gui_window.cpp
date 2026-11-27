@@ -1,5 +1,6 @@
 #include "ui/gui_window.h"
 #include "common/win_helpers.h"
+#include "resource.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -14,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace zeroframe {
+namespace velodesk {
 namespace {
 
 constexpr UINT_PTR kUiRefreshTimerId = 1;
@@ -34,7 +35,6 @@ constexpr UINT kUiRefreshIntervalMs = 500;
 
 void EnableDarkTitleBar(HWND hwnd) noexcept {
     const BOOL dark = TRUE;
-    // Attribute 20 = Windows 10 20H1+ & Windows 11; fallback 19 = Windows 10 1903/1909
     if (FAILED(::DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark)))) {
         ::DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
     }
@@ -54,12 +54,25 @@ GuiWindow::~GuiWindow() {
     Destroy();
 }
 
-bool GuiWindow::Create(HINSTANCE hInstance, GuiCallbacks callbacks, bool initiallyVisible) {
+void GuiWindow::Initialize(HINSTANCE hInstance, GuiCallbacks callbacks) {
     hInstance_ = hInstance;
     callbacks_ = std::move(callbacks);
+}
 
-    if (!EnsureDeviceIndependentResources()) {
-        return false;
+bool GuiWindow::EnsureWindowCreated() {
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+        return true;
+    }
+
+    if (!iconBig_) {
+        iconBig_ = static_cast<HICON>(::LoadImageW(
+            hInstance_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+            ::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    }
+    if (!iconSmall_) {
+        iconSmall_ = static_cast<HICON>(::LoadImageW(
+            hInstance_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+            ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     }
 
     WNDCLASSEXW wc{};
@@ -67,7 +80,8 @@ bool GuiWindow::Create(HINSTANCE hInstance, GuiCallbacks callbacks, bool initial
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = StaticWndProc;
     wc.hInstance = hInstance_;
-    wc.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = iconBig_ ? iconBig_ : ::LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = iconSmall_ ? iconSmall_ : wc.hIcon;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kGuiWindowClass;
@@ -78,7 +92,7 @@ bool GuiWindow::Create(HINSTANCE hInstance, GuiCallbacks callbacks, bool initial
     hwnd_ = ::CreateWindowExW(
         0,
         kGuiWindowClass,
-        L"ZeroFrame",
+        L"VeloDesk",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -93,6 +107,9 @@ bool GuiWindow::Create(HINSTANCE hInstance, GuiCallbacks callbacks, bool initial
         return false;
     }
 
+    if (iconBig_) ::SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig_));
+    if (iconSmall_) ::SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
+
     dpi_ = ::GetDpiForWindow(hwnd_);
     const int physW = ::MulDiv(920, static_cast<int>(dpi_), 96);
     const int physH = ::MulDiv(640, static_cast<int>(dpi_), 96);
@@ -100,32 +117,29 @@ bool GuiWindow::Create(HINSTANCE hInstance, GuiCallbacks callbacks, bool initial
 
     EnableDarkTitleBar(hwnd_);
     ::DragAcceptFiles(hwnd_, TRUE);
-
-    if (initiallyVisible) {
-        Show();
-    }
     return true;
 }
 
 void GuiWindow::Destroy() {
-    DiscardRenderTarget();
+    ReleaseAllD2dResources();
     if (hwnd_ && ::IsWindow(hwnd_)) {
         ::DestroyWindow(hwnd_);
     }
     hwnd_ = nullptr;
-    titleFormat_.Reset();
-    subtitleFormat_.Reset();
-    sectionFormat_.Reset();
-    bodyFormat_.Reset();
-    smallFormat_.Reset();
-    badgeFormat_.Reset();
-    wicFactory_.Reset();
-    dwriteFactory_.Reset();
-    d2dFactory_.Reset();
+    if (iconBig_) {
+        ::DestroyIcon(iconBig_);
+        iconBig_ = nullptr;
+    }
+    if (iconSmall_) {
+        ::DestroyIcon(iconSmall_);
+        iconSmall_ = nullptr;
+    }
 }
 
 void GuiWindow::Show() {
-    if (!hwnd_) return;
+    if (!EnsureWindowCreated()) {
+        return;
+    }
     ::ShowWindow(hwnd_, SW_SHOWNORMAL);
     ::SetForegroundWindow(hwnd_);
     ::SetTimer(hwnd_, kUiRefreshTimerId, kUiRefreshIntervalMs, nullptr);
@@ -136,8 +150,12 @@ void GuiWindow::Hide() {
     if (!hwnd_) return;
     ::KillTimer(hwnd_, kUiRefreshTimerId);
     ::ShowWindow(hwnd_, SW_HIDE);
-    // Release D2D render target and cached GPU bitmaps when hidden to tray -> 0 MB VRAM overhead.
-    DiscardRenderTarget();
+
+    // RAM optimization: release all ID2D1Bitmap thumbnails, render target, and D2D/WIC factories when hidden.
+    ReleaseAllD2dResources();
+    if (callbacks_.onGuiHidden) {
+        callbacks_.onGuiHidden();
+    }
 }
 
 void GuiWindow::Refresh() {
@@ -224,7 +242,7 @@ bool GuiWindow::EnsureRenderTarget() {
 
     renderTarget_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
     if (FAILED(renderTarget_->CreateSolidColorBrush(HexColor(0xFFFFFF), &brush_))) {
-        DiscardRenderTarget();
+        ReleaseAllD2dResources();
         return false;
     }
 
@@ -233,10 +251,19 @@ bool GuiWindow::EnsureRenderTarget() {
     return true;
 }
 
-void GuiWindow::DiscardRenderTarget() {
+void GuiWindow::ReleaseAllD2dResources() {
     thumbCache_.clear();
     brush_.Reset();
     renderTarget_.Reset();
+    titleFormat_.Reset();
+    subtitleFormat_.Reset();
+    sectionFormat_.Reset();
+    bodyFormat_.Reset();
+    smallFormat_.Reset();
+    badgeFormat_.Reset();
+    wicFactory_.Reset();
+    dwriteFactory_.Reset();
+    d2dFactory_.Reset();
 }
 
 ID2D1Bitmap* GuiWindow::GetOrLoadThumbnail(const std::wstring& id, const std::wstring& thumbPath) {
@@ -274,26 +301,8 @@ ID2D1Bitmap* GuiWindow::GetOrLoadThumbnail(const std::wstring& id, const std::ws
         return nullptr;
     }
 
-    UINT w = 0;
-    UINT h = 0;
-    if (FAILED(converter->GetSize(&w, &h)) || w == 0 || h == 0) {
-        return nullptr;
-    }
-
-    // Downscale gallery thumbnails to <= 480px wide to keep VRAM minimal.
-    ComPtr<IWICBitmapSource> source = converter;
-    constexpr UINT kMaxThumbW = 480;
-    if (w > kMaxThumbW) {
-        const UINT scaledH = std::max(1u, static_cast<UINT>((static_cast<uint64_t>(h) * kMaxThumbW) / w));
-        ComPtr<IWICBitmapScaler> scaler;
-        if (SUCCEEDED(wicFactory_->CreateBitmapScaler(&scaler)) &&
-            SUCCEEDED(scaler->Initialize(converter.Get(), kMaxThumbW, scaledH, WICBitmapInterpolationModeFant))) {
-            source = scaler;
-        }
-    }
-
     ComPtr<ID2D1Bitmap> bitmap;
-    if (FAILED(renderTarget_->CreateBitmapFromWicBitmap(source.Get(), nullptr, &bitmap))) {
+    if (FAILED(renderTarget_->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &bitmap))) {
         return nullptr;
     }
 
@@ -311,7 +320,6 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
     galleryAreaRect_ = D2D1::RectF(pad, headerH + 6.0f, dipWidth_ - pad, std::max(headerH + 140.0f, dipHeight_ - dockH - 10.0f));
     dockRect_ = D2D1::RectF(0.0f, dipHeight_ - dockH, dipWidth_, dipHeight_);
 
-    // Gallery grid calculation
     cards_.clear();
     const float areaW = galleryAreaRect_.right - galleryAreaRect_.left - 12.0f;
     const float gap = 16.0f;
@@ -345,7 +353,6 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
         cards_.push_back(std::move(cl));
     }
 
-    // Bottom Dock controls
     const float dy = dockRect_.top + 20.0f;
     playPauseRect_ = D2D1::RectF(pad, dy, pad + 124.0f, dy + 38.0f);
     muteRect_ = D2D1::RectF(pad + 136.0f, dy, pad + 242.0f, dy + 38.0f);
@@ -366,17 +373,14 @@ void GuiWindow::DrawToggleSwitch(
     const D2D1_RECT_F& rowRect,
     const wchar_t* title,
     bool checked,
-    bool hovered,
-    bool showShieldHint) {
+    bool hovered) {
 
-    // Subtle container card
     brush_->SetColor(HexColor(hovered ? 0x222836 : 0x1B202B));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rowRect, 8.0f, 8.0f), brush_.Get());
 
     brush_->SetColor(HexColor(checked ? 0x3B82F6 : 0x2D3548, checked ? 0.55f : 1.0f));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rowRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
 
-    // Toggle pill on the right side
     const float pillW = 38.0f;
     const float pillH = 20.0f;
     const float pillX = rowRect.right - 12.0f - pillW;
@@ -392,14 +396,9 @@ void GuiWindow::DrawToggleSwitch(
     brush_->SetColor(HexColor(0xFFFFFF));
     renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), knobR, knobR), brush_.Get());
 
-    // Label text
-    std::wstring label = title;
-    if (showShieldHint) {
-        label += L" (Admin)";
-    }
     const D2D1_RECT_F textRect = D2D1::RectF(rowRect.left + 12.0f, rowRect.top, pillRect.left - 8.0f, rowRect.bottom);
     brush_->SetColor(HexColor(0xE5E7EB));
-    renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), bodyFormat_.Get(), textRect, brush_.Get());
+    renderTarget_->DrawTextW(title, static_cast<UINT32>(::wcslen(title)), bodyFormat_.Get(), textRect, brush_.Get());
 }
 
 void GuiWindow::Render() {
@@ -416,22 +415,18 @@ void GuiWindow::Render() {
 
     // 1. Header
     const float pad = 24.0f;
-    constexpr std::wstring_view kTitleText = L"ZeroFrame";
+    constexpr std::wstring_view kTitle = L"VeloDesk";
     brush_->SetColor(HexColor(0xF9FAFB));
     renderTarget_->DrawTextW(
-        kTitleText.data(), static_cast<UINT32>(kTitleText.size()),
-        titleFormat_.Get(), D2D1::RectF(pad, 12.0f, 200.0f, 44.0f), brush_.Get());
+        kTitle.data(), static_cast<UINT32>(kTitle.size()),
+        titleFormat_.Get(), D2D1::RectF(pad, 12.0f, 180.0f, 44.0f), brush_.Get());
 
-    constexpr std::wstring_view kSubText = L"Zero-latency Windows 10/11 live wallpaper  \u2022  Drag & drop .mp4 files anywhere";
+    constexpr std::wstring_view kSubtitle = L"Zero-latency Windows 10/11 live wallpaper  \u2022  Drag & drop .mp4 files anywhere";
     brush_->SetColor(HexColor(0x9CA3AF));
     renderTarget_->DrawTextW(
-        kSubText.data(),
-        static_cast<UINT32>(kSubText.size()),
-        subtitleFormat_.Get(),
-        D2D1::RectF(pad, 44.0f, addBtnRect_.left - 16.0f, 64.0f),
-        brush_.Get());
+        kSubtitle.data(), static_cast<UINT32>(kSubtitle.size()),
+        subtitleFormat_.Get(), D2D1::RectF(pad, 44.0f, addBtnRect_.left - 16.0f, 64.0f), brush_.Get());
 
-    // Status pill next to title
     const wchar_t* badgeText = L"IDLE";
     uint32_t badgeHex = 0x374151;
     if (!st.hasActiveWallpaper) {
@@ -460,22 +455,20 @@ void GuiWindow::Render() {
         badgeHex = 0x3B82F6;
     }
 
-    const D2D1_RECT_F statusPill = D2D1::RectF(146.0f, 18.0f, 304.0f, 40.0f);
+    const D2D1_RECT_F statusPill = D2D1::RectF(140.0f, 18.0f, 298.0f, 40.0f);
     brush_->SetColor(HexColor(badgeHex, 0.20f));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get());
     brush_->SetColor(HexColor(badgeHex));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get(), 1.0f);
     renderTarget_->DrawTextW(badgeText, static_cast<UINT32>(::wcslen(badgeText)), badgeFormat_.Get(), statusPill, brush_.Get());
 
-    // "+ Add MP4 Wallpaper" button
     const bool addHovered = (hoverTarget_ == HitTarget::AddMp4Btn);
     brush_->SetColor(HexColor(addHovered ? 0x60A5FA : 0x3B82F6));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(addBtnRect_, 8.0f, 8.0f), brush_.Get());
     brush_->SetColor(HexColor(0xFFFFFF));
-    constexpr std::wstring_view kAddText = L"+ Add MP4 Wallpaper";
+    constexpr std::wstring_view kAddBtn = L"+ Add MP4 Wallpaper";
     renderTarget_->DrawTextW(
-        kAddText.data(),
-        static_cast<UINT32>(kAddText.size()),
+        kAddBtn.data(), static_cast<UINT32>(kAddBtn.size()),
         sectionFormat_.Get(),
         D2D1::RectF(addBtnRect_.left + 16.0f, addBtnRect_.top, addBtnRect_.right - 8.0f, addBtnRect_.bottom),
         brush_.Get());
@@ -494,14 +487,11 @@ void GuiWindow::Render() {
         brush_->SetColor(HexColor(0x2E364A));
         renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(dropRect, 12.0f, 12.0f), brush_.Get(), 1.5f);
         brush_->SetColor(HexColor(0x9CA3AF));
-        constexpr std::wstring_view kEmptyText =
-            L"Your ZeroFrame library is empty.\nDrag & drop an .mp4 file here or click \"+ Add MP4 Wallpaper\".";
+        constexpr std::wstring_view kEmpty =
+            L"Your VeloDesk library is empty.\nDrag & drop an .mp4 file here or click \"+ Add MP4 Wallpaper\".";
         renderTarget_->DrawTextW(
-            kEmptyText.data(),
-            static_cast<UINT32>(kEmptyText.size()),
-            smallFormat_.Get(),
-            dropRect,
-            brush_.Get());
+            kEmpty.data(), static_cast<UINT32>(kEmpty.size()),
+            smallFormat_.Get(), dropRect, brush_.Get());
     } else {
         for (int i = 0; i < static_cast<int>(cards_.size()); ++i) {
             const auto& card = cards_[static_cast<size_t>(i)];
@@ -540,7 +530,8 @@ void GuiWindow::Render() {
                 brush_->SetColor(HexColor(0x3B82F6, 0.92f));
                 renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(activeTag, 4.0f, 4.0f), brush_.Get());
                 brush_->SetColor(HexColor(0xFFFFFF));
-                renderTarget_->DrawTextW(L"ACTIVE", 6, badgeFormat_.Get(), activeTag, brush_.Get());
+                constexpr std::wstring_view kActive = L"ACTIVE";
+                renderTarget_->DrawTextW(kActive.data(), static_cast<UINT32>(kActive.size()), badgeFormat_.Get(), activeTag, brush_.Get());
             }
 
             if (isCardHovered) {
@@ -563,7 +554,6 @@ void GuiWindow::Render() {
 
     renderTarget_->PopAxisAlignedClip();
 
-    // Gallery scroll indicator
     if (maxScrollY_ > 0.0f) {
         const float trackH = galleryAreaRect_.bottom - galleryAreaRect_.top;
         const float thumbRatio = trackH / (trackH + maxScrollY_);
@@ -580,7 +570,6 @@ void GuiWindow::Render() {
     brush_->SetColor(HexColor(0x262C3B));
     renderTarget_->DrawLine(D2D1::Point2F(0.0f, dockRect_.top), D2D1::Point2F(dipWidth_, dockRect_.top), brush_.Get(), 1.0f);
 
-    // Play/Pause button
     const bool playHovered = (hoverTarget_ == HitTarget::PlayPauseBtn);
     brush_->SetColor(HexColor(playHovered ? 0x2D3548 : 0x222836));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(playPauseRect_, 8.0f, 8.0f), brush_.Get());
@@ -588,14 +577,8 @@ void GuiWindow::Render() {
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(playPauseRect_, 8.0f, 8.0f), brush_.Get(), 1.0f);
     brush_->SetColor(HexColor(0xF3F4F6));
     const wchar_t* playLbl = st.userPaused ? L"\u25B6  Resume" : L"\u23F8  Pause";
-    renderTarget_->DrawTextW(
-        playLbl,
-        static_cast<UINT32>(::wcslen(playLbl)),
-        smallFormat_.Get(),
-        playPauseRect_,
-        brush_.Get());
+    renderTarget_->DrawTextW(playLbl, static_cast<UINT32>(::wcslen(playLbl)), smallFormat_.Get(), playPauseRect_, brush_.Get());
 
-    // Mute/Unmute button
     const bool muteHovered = (hoverTarget_ == HitTarget::MuteBtn);
     brush_->SetColor(HexColor(muteHovered ? 0x2D3548 : (st.muted ? 0x252236 : 0x222836)));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(muteRect_, 8.0f, 8.0f), brush_.Get());
@@ -605,7 +588,6 @@ void GuiWindow::Render() {
     const wchar_t* muteLbl = st.muted ? L"Muted" : L"Sound On";
     renderTarget_->DrawTextW(muteLbl, static_cast<UINT32>(::wcslen(muteLbl)), smallFormat_.Get(), muteRect_, brush_.Get());
 
-    // Volume slider
     const float trackCy = (volumeTrackRect_.top + volumeTrackRect_.bottom) * 0.5f;
     const float trackW = volumeTrackRect_.right - volumeTrackRect_.left;
     const float volFrac = static_cast<float>(std::clamp(st.volume, 0.0, 1.0));
@@ -633,13 +615,11 @@ void GuiWindow::Render() {
         D2D1::RectF(volumeTrackRect_.right + 8.0f, volumeTrackRect_.top, volumeTrackRect_.right + 50.0f, volumeTrackRect_.bottom),
         brush_.Get());
 
-    // 4 1-Click Toggles
     DrawToggleSwitch(
         toggleBootRect_,
         L"Instant Boot Service",
         st.serviceInstalled,
-        hoverTarget_ == HitTarget::ToggleInstantBoot,
-        false);
+        hoverTarget_ == HitTarget::ToggleInstantBoot);
     DrawToggleSwitch(
         toggleFullscreenRect_,
         L"Auto-Pause Fullscreen",
@@ -658,7 +638,7 @@ void GuiWindow::Render() {
 
     const HRESULT hr = renderTarget_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
-        DiscardRenderTarget();
+        ReleaseAllD2dResources();
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -945,7 +925,7 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_CLOSE:
-            // Closing [X] hides GUI to System Tray while keeping live wallpaper running.
+            // Closing [X] hides GUI to System Tray and frees Direct2D resources while wallpaper keeps running.
             Hide();
             return 0;
 
@@ -956,4 +936,4 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
 }
 
-}  // namespace zeroframe
+}  // namespace velodesk

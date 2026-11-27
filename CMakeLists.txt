@@ -1,22 +1,27 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(ZeroFrame
+project(VeloDesk
     VERSION 1.0.0
-    DESCRIPTION "Zero-latency Windows 10/11 live wallpaper service, GPU pre-warming engine, and Direct2D GUI"
-    LANGUAGES CXX
+    DESCRIPTION "Zero-latency Windows 10/11 single-binary live wallpaper engine, service, and Direct2D GUI"
+    LANGUAGES CXX RC
 )
 
 if(NOT WIN32)
-    message(FATAL_ERROR "ZeroFrame targets Windows 10/11 exclusively.")
+    message(FATAL_ERROR "VeloDesk targets Windows 10/11 exclusively.")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+# Static MSVC CRT linking (/MT in Release, /MTd in Debug) so dist/VeloDesk.exe runs standalone with zero external DLLs
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-set(ZEROFRAME_COMPILE_DEFS
+# Output Release executable directly to dist/VeloDesk.exe
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/dist")
+
+set(VELODESK_COMPILE_DEFS
     UNICODE
     _UNICODE
     NOMINMAX
@@ -27,36 +32,17 @@ set(ZEROFRAME_COMPILE_DEFS
 )
 
 # ------------------------------------------------------------------------------
-# 1. ZeroFrameSvc.exe - Lightweight Windows Service (CONSOLE subsystem, <2MB RAM)
+# VeloDesk.exe - Unified Single-Binary (Service + Pre-Warming Engine + Direct2D GUI)
 # ------------------------------------------------------------------------------
-add_executable(ZeroFrameSvc
-    src/service/service_main.cpp
-    src/common/win_helpers.h
-)
-
-target_include_directories(ZeroFrameSvc PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
-
-target_compile_definitions(ZeroFrameSvc PRIVATE ${ZEROFRAME_COMPILE_DEFS})
-
-target_link_libraries(ZeroFrameSvc PRIVATE
-    wtsapi32.lib
-    advapi32.lib
-    userenv.lib
-    user32.lib
-    ole32.lib
-    oleaut32.lib
-)
-
-# ------------------------------------------------------------------------------
-# 2. ZeroFrame.exe - GPU Pre-Warming Engine + Native Dark-Mode Direct2D GUI
-# ------------------------------------------------------------------------------
-add_executable(ZeroFrame WIN32
+add_executable(VeloDesk WIN32
     src/main.cpp
+    src/app.rc
+    src/resource.h
     src/common/win_helpers.h
     src/common/config_manager.h
     src/common/config_manager.cpp
+    src/service/service_main.h
+    src/service/service_main.cpp
     src/engine/desktop_hook.h
     src/engine/desktop_hook.cpp
     src/engine/media_engine.h
@@ -69,13 +55,13 @@ add_executable(ZeroFrame WIN32
     src/ui/tray_icon.cpp
 )
 
-target_include_directories(ZeroFrame PRIVATE
+target_include_directories(VeloDesk PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-target_compile_definitions(ZeroFrame PRIVATE ${ZEROFRAME_COMPILE_DEFS})
+target_compile_definitions(VeloDesk PRIVATE ${VELODESK_COMPILE_DEFS})
 
-target_link_libraries(ZeroFrame PRIVATE
+target_link_libraries(VeloDesk PRIVATE
     d3d11.lib
     dxgi.lib
     d2d1.lib
@@ -98,16 +84,14 @@ target_link_libraries(ZeroFrame PRIVATE
 )
 
 if(MSVC)
-    foreach(tgt ZeroFrameSvc ZeroFrame)
-        target_compile_options(${tgt} PRIVATE
-            /W4
-            /permissive-
-            /Zc:__cplusplus
-            /utf-8
-            $<$<CONFIG:Release>:/O2 /Oi /GL /Gy>
-        )
-        target_link_options(${tgt} PRIVATE
-            $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
-        )
-    endforeach()
+    target_compile_options(VeloDesk PRIVATE
+        /W4
+        /permissive-
+        /Zc:__cplusplus
+        /utf-8
+        $<$<CONFIG:Release>:/O2 /Oi /GL /Gy>
+    )
+    target_link_options(VeloDesk PRIVATE
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+    )
 endif()

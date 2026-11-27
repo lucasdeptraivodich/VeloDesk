@@ -4,7 +4,7 @@
 
 #include <string>
 
-namespace zeroframe {
+namespace velodesk {
 
 enum class DesktopAttachMode {
     None = 0,
@@ -35,10 +35,6 @@ public:
     DesktopHook(const DesktopHook&) = delete;
     DesktopHook& operator=(const DesktopHook&) = delete;
 
-    /**
-     * @brief Creates the borderless WS_POPUP render surface window (initially hidden until attached)
-     *        so D3D11 & IMFMediaEngine can pre-warm video frames while explorer.exe initializes.
-     */
     [[nodiscard]] bool CreateRenderWindow(
         HINSTANCE hInstance,
         WNDPROC wndProc,
@@ -46,17 +42,8 @@ public:
         DesktopSurfaceInfo& outInfo,
         std::wstring* outError = nullptr);
 
-    /**
-     * @brief Non-blocking probe & attach into WorkerW behind SHELLDLL_DefView.
-     *        Safe to call every 5ms at logon until explorer.exe creates Progman/SHELLDLL_DefView.
-     */
     [[nodiscard]] bool TryAttachToDesktop(DesktopSurfaceInfo& info);
-
-    /**
-     * @brief Verifies parent validity & monitor geometry, reattaching or resizing if changed.
-     */
     [[nodiscard]] bool EnsureAttachedAndSized(DesktopSurfaceInfo& info, bool& outResized);
-
     void DestroyRenderWindow(DesktopSurfaceInfo& info);
 
     [[nodiscard]] static RECT ComputePrimaryMonitorRect() noexcept;
@@ -64,4 +51,4 @@ public:
     [[nodiscard]] static bool IsOnBatteryPower() noexcept;
 };
 
-}  // namespace zeroframe
+}  // namespace velodesk

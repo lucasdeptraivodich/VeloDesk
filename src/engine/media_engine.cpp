@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace zeroframe {
+namespace velodesk {
 
 class MediaEngineNotifyImpl final : public IMFMediaEngineNotify {
 public:
@@ -124,6 +124,7 @@ void MediaEnginePlayer::Shutdown() {
         }
         notifyCallback_.Reset();
         dxgiDeviceManager_.Reset();
+        reusableBackBuffer_.Reset();
         primaryOutput_.Reset();
         swapChain_.Reset();
         dxgiFactory_.Reset();
@@ -160,6 +161,7 @@ bool MediaEnginePlayer::CreateDeviceAndSwapChain(HWND targetHwnd, UINT width, UI
         D3D_FEATURE_LEVEL_10_0
     };
 
+    // Never enable D3D11_CREATE_DEVICE_DEBUG in Release builds to avoid SDK debug-layer overhead.
     D3D_FEATURE_LEVEL achieved{};
     HRESULT hr = ::D3D11CreateDevice(
         nullptr,
@@ -206,7 +208,6 @@ bool MediaEnginePlayer::CreateDeviceAndSwapChain(HWND targetHwnd, UINT width, UI
         return false;
     }
 
-    // Critical guardrail: enable multithread protection before passing device to IMFDXGIDeviceManager.
     if (SUCCEEDED(d3dDevice_.As(&d3dMultithread_))) {
         d3dMultithread_->SetMultithreadProtected(TRUE);
     }
@@ -253,7 +254,7 @@ bool MediaEnginePlayer::CreateDeviceAndSwapChain(HWND targetHwnd, UINT width, UI
     }
     if (FAILED(hr)) {
         scDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        scDesc.BufferCount = 1;
+        scDesc.BufferCount = 2;
         hr = dxgiFactory_->CreateSwapChainForHwnd(d3dDevice_.Get(), targetHwnd, &scDesc, nullptr, nullptr, &swapChain_);
     }
     if (FAILED(hr)) {
@@ -261,7 +262,31 @@ bool MediaEnginePlayer::CreateDeviceAndSwapChain(HWND targetHwnd, UINT width, UI
         return false;
     }
 
-    return true;
+    // Create a single reusable ID3D11Texture2D render target for TransferVideoFrame.
+    return EnsureReusableBackBufferLocked();
+}
+
+bool MediaEnginePlayer::EnsureReusableBackBufferLocked() {
+    if (reusableBackBuffer_) {
+        return true;
+    }
+    if (!d3dDevice_ || width_ == 0 || height_ == 0) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = width_;
+    texDesc.Height = height_;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.SampleDesc.Quality = 0;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    const HRESULT hr = d3dDevice_->CreateTexture2D(&texDesc, nullptr, &reusableBackBuffer_);
+    return SUCCEEDED(hr) && reusableBackBuffer_;
 }
 
 bool MediaEnginePlayer::CreateMediaEngine(std::wstring* outError) {
@@ -311,6 +336,7 @@ bool MediaEnginePlayer::RecoverLostDevice() {
         return false;
     }
 
+    reusableBackBuffer_.Reset();
     primaryOutput_.Reset();
     swapChain_.Reset();
     dxgiFactory_.Reset();
@@ -365,7 +391,7 @@ bool MediaEnginePlayer::LoadSource(
         videoWidth_ = 0;
         videoHeight_ = 0;
 
-        // Guardrail: apply muted & volume BEFORE SetSource to prevent any brief audio burst.
+        // Apply muted & volume BEFORE SetSource to prevent any brief audio burst on boot.
         mediaEngine_->SetMuted(muted ? TRUE : FALSE);
         mediaEngine_->SetVolume(muted ? 0.0 : currentVolume_);
         mediaEngine_->SetLoop(TRUE);
@@ -386,7 +412,6 @@ bool MediaEnginePlayer::LoadSource(
         if (startPlaying) {
             mediaEngine_->Play();
         } else {
-            // Trigger immediate preload & decoding of initial frames into D3D11 VRAM while explorer starts.
             mediaEngine_->Load();
         }
     }
@@ -412,6 +437,9 @@ bool MediaEnginePlayer::Resize(UINT width, UINT height) {
         if (!swapChain_) {
             return false;
         }
+
+        // Release all references to swap-chain back buffers before ResizeBuffers.
+        reusableBackBuffer_.Reset();
         if (d3dContext_) {
             d3dContext_->ClearState();
             d3dContext_->Flush();
@@ -535,12 +563,7 @@ void MediaEnginePlayer::RenderSingleFrameLocked() {
         }
     }
 
-    ComPtr<IDXGISurface> backBuffer;
-    HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-    if (FAILED(hr)) {
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-            deviceLost_.store(true, std::memory_order_release);
-        }
+    if (!EnsureReusableBackBufferLocked()) {
         return;
     }
 
@@ -548,8 +571,9 @@ void MediaEnginePlayer::RenderSingleFrameLocked() {
     const RECT dstRect{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
     const MFARGB borderColor{0, 0, 0, 255};
 
-    hr = mediaEngine_->TransferVideoFrame(backBuffer.Get(), &srcRect, &dstRect, &borderColor);
+    HRESULT hr = mediaEngine_->TransferVideoFrame(reusableBackBuffer_.Get(), &srcRect, &dstRect, &borderColor);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        reusableBackBuffer_.Reset();
         deviceLost_.store(true, std::memory_order_release);
         return;
     }
@@ -557,8 +581,21 @@ void MediaEnginePlayer::RenderSingleFrameLocked() {
         return;
     }
 
+    ComPtr<ID3D11Texture2D> swapBackBuffer;
+    hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&swapBackBuffer));
+    if (FAILED(hr)) {
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            reusableBackBuffer_.Reset();
+            deviceLost_.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
+    d3dContext_->CopyResource(swapBackBuffer.Get(), reusableBackBuffer_.Get());
+
     hr = swapChain_->Present(0, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        reusableBackBuffer_.Reset();
         deviceLost_.store(true, std::memory_order_release);
     }
 }
@@ -574,7 +611,6 @@ void MediaEnginePlayer::RenderThreadMain() {
             }
         }
 
-        // Pre-warm initial GPU frame even before unpausing on desktop attachment.
         if (paused_.load(std::memory_order_acquire)) {
             if (prewarmFramePending_.load(std::memory_order_acquire) && mediaReady_.load(std::memory_order_acquire)) {
                 std::lock_guard lock(engineMutex_);
@@ -617,4 +653,4 @@ void MediaEnginePlayer::RenderThreadMain() {
     }
 }
 
-}  // namespace zeroframe
+}  // namespace velodesk

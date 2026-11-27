@@ -14,7 +14,7 @@
 #include <sstream>
 #include <string_view>
 
-namespace zeroframe {
+namespace velodesk {
 namespace {
 
 [[nodiscard]] bool ReadAllBytes(const std::filesystem::path& path, std::string& outBytes) {
@@ -410,11 +410,15 @@ std::filesystem::path ConfigManager::GetDataDir() {
             localAppData = GetExecutableDir();
         }
     }
-    return localAppData / L"ZeroFrame";
+    return localAppData / L"VeloDesk";
 }
 
 std::filesystem::path ConfigManager::GetLibraryDir() {
     return GetDataDir() / L"library";
+}
+
+std::filesystem::path ConfigManager::GetCachedWallpaperPath() {
+    return GetDataDir() / L"cached_first_frame.jpg";
 }
 
 std::filesystem::path ConfigManager::GetConfigPath() {
@@ -496,4 +500,4 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
     return WriteAllBytesAtomic(GetConfigPath(), oss.str(), outError);
 }
 
-}  // namespace zeroframe
+}  // namespace velodesk

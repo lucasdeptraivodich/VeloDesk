@@ -4,7 +4,7 @@
 
 #include <functional>
 
-namespace zeroframe {
+namespace velodesk {
 
 struct TrayCallbacks {
     std::function<void()> onOpenGui;
@@ -16,7 +16,7 @@ struct TrayCallbacks {
 };
 
 /**
- * @brief Lightweight Win32 System Tray icon controller using Shell_NotifyIconW.
+ * @brief Lightweight Win32 System Tray icon controller using Shell_NotifyIconW and IDI_APP_ICON.
  */
 class TrayIcon final {
 public:
@@ -28,7 +28,7 @@ public:
     TrayIcon(const TrayIcon&) = delete;
     TrayIcon& operator=(const TrayIcon&) = delete;
 
-    bool Create(HWND ownerHwnd, TrayCallbacks callbacks);
+    bool Create(HWND ownerHwnd, HINSTANCE hInstance, TrayCallbacks callbacks);
     void Destroy();
     void UpdateTooltip(const wchar_t* text);
     void HandleMessage(WPARAM wParam, LPARAM lParam);
@@ -37,8 +37,9 @@ private:
     void ShowContextMenu();
 
     HWND ownerHwnd_ = nullptr;
+    HICON trayIconHandle_ = nullptr;
     TrayCallbacks callbacks_;
     bool created_ = false;
 };
 
-}  // namespace zeroframe
+}  // namespace velodesk

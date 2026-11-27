@@ -1,10 +1,11 @@
 #include "ui/tray_icon.h"
+#include "resource.h"
 
 #include <shellapi.h>
 
 #include <cwchar>
 
-namespace zeroframe {
+namespace velodesk {
 namespace {
 
 constexpr UINT kTrayUid = 1;
@@ -22,10 +23,21 @@ TrayIcon::~TrayIcon() {
     Destroy();
 }
 
-bool TrayIcon::Create(HWND ownerHwnd, TrayCallbacks callbacks) {
+bool TrayIcon::Create(HWND ownerHwnd, HINSTANCE hInstance, TrayCallbacks callbacks) {
     Destroy();
     ownerHwnd_ = ownerHwnd;
     callbacks_ = std::move(callbacks);
+
+    trayIconHandle_ = static_cast<HICON>(::LoadImageW(
+        hInstance,
+        MAKEINTRESOURCEW(IDI_APP_ICON),
+        IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXSMICON),
+        ::GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR));
+    if (!trayIconHandle_) {
+        trayIconHandle_ = ::LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    }
 
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -33,23 +45,26 @@ bool TrayIcon::Create(HWND ownerHwnd, TrayCallbacks callbacks) {
     nid.uID = kTrayUid;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kCallbackMessage;
-    nid.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
-    ::wcscpy_s(nid.szTip, L"ZeroFrame Live Wallpaper");
+    nid.hIcon = trayIconHandle_ ? trayIconHandle_ : ::LoadIconW(nullptr, IDI_APPLICATION);
+    ::wcscpy_s(nid.szTip, L"VeloDesk Live Wallpaper");
 
     created_ = (::Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
     return created_;
 }
 
 void TrayIcon::Destroy() {
-    if (!created_) {
-        return;
+    if (created_) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = ownerHwnd_;
+        nid.uID = kTrayUid;
+        ::Shell_NotifyIconW(NIM_DELETE, &nid);
+        created_ = false;
     }
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = ownerHwnd_;
-    nid.uID = kTrayUid;
-    ::Shell_NotifyIconW(NIM_DELETE, &nid);
-    created_ = false;
+    if (trayIconHandle_) {
+        ::DestroyIcon(trayIconHandle_);
+        trayIconHandle_ = nullptr;
+    }
     ownerHwnd_ = nullptr;
 }
 
@@ -87,12 +102,12 @@ void TrayIcon::ShowContextMenu() {
     HMENU menu = ::CreatePopupMenu();
     if (!menu) return;
 
-    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, L"Open ZeroFrame");
+    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, L"Open VeloDesk");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, paused ? L"Resume" : L"Pause");
     ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MUTE, muted ? L"Unmute" : L"Mute");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, L"Exit");
+    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, L"Exit VeloDesk");
 
     ::SetMenuDefaultItem(menu, IDM_OPEN_GUI, FALSE);
     ::SetForegroundWindow(ownerHwnd_);
@@ -126,4 +141,4 @@ void TrayIcon::ShowContextMenu() {
     }
 }
 
-}  // namespace zeroframe
+}  // namespace velodesk

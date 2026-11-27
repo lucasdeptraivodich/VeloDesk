@@ -1,3 +1,4 @@
+#include "service/service_main.h"
 #include "common/win_helpers.h"
 
 #include <userenv.h>
@@ -7,10 +8,10 @@
 #include <cwchar>
 #include <deque>
 #include <filesystem>
-#include <iostream>
 #include <mutex>
 #include <string>
 
+namespace velodesk {
 namespace {
 
 SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
@@ -85,22 +86,21 @@ void QueueSessionLaunch(DWORD sessionId) {
     }
 }
 
-void LaunchZeroFrameInSession(DWORD sessionId) {
+void LaunchVeloDeskInSession(DWORD sessionId) {
     if (sessionId == 0 || sessionId == 0xFFFFFFFF) {
         return;
     }
 
-    const std::filesystem::path exeDir = zeroframe::GetExecutableDir();
-    const std::filesystem::path targetExe = exeDir / zeroframe::kAppExeName;
-    if (!std::filesystem::exists(targetExe)) {
+    const std::filesystem::path exePath = GetExecutablePath();
+    if (exePath.empty() || !std::filesystem::exists(exePath)) {
         return;
     }
 
-    if (IsProcessRunningInSession(zeroframe::kAppExeName, sessionId)) {
+    if (IsProcessRunningInSession(kAppExeName, sessionId)) {
         return;
     }
 
-    // Retry briefly if LSA has not finished creating the interactive session token at the exact logon millisecond.
+    // Retry briefly if LSA has not finished publishing the interactive token at logon millisecond 0.
     HANDLE userToken = nullptr;
     for (int attempt = 0; attempt < 12; ++attempt) {
         if (::WTSQueryUserToken(sessionId, &userToken) && userToken != nullptr) {
@@ -130,8 +130,8 @@ void LaunchZeroFrameInSession(DWORD sessionId) {
         return;
     }
 
-    // Mandatory environment & window-station setup so %LocalAppData% resolves to the user's profile
-    // and ZeroFrame.exe renders on the interactive desktop (winsta0\default).
+    // Mandatory environment & desktop setup so %LocalAppData% resolves to the logged-in user's profile
+    // and VeloDesk.exe renders on the interactive desktop (winsta0\default).
     LPVOID envBlock = nullptr;
     const BOOL hasEnv = ::CreateEnvironmentBlock(&envBlock, primaryToken, FALSE);
 
@@ -140,7 +140,7 @@ void LaunchZeroFrameInSession(DWORD sessionId) {
     si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
 
     PROCESS_INFORMATION pi{};
-    std::wstring cmdLine = L"\"" + targetExe.wstring() + L"\" --autostart";
+    std::wstring cmdLine = L"\"" + exePath.wstring() + L"\" --autostart";
 
     DWORD creationFlags = HIGH_PRIORITY_CLASS;
     if (hasEnv && envBlock != nullptr) {
@@ -149,14 +149,14 @@ void LaunchZeroFrameInSession(DWORD sessionId) {
 
     if (::CreateProcessAsUserW(
             primaryToken,
-            targetExe.c_str(),
+            exePath.c_str(),
             cmdLine.data(),
             nullptr,
             nullptr,
             FALSE,
             creationFlags,
             hasEnv ? envBlock : nullptr,
-            exeDir.c_str(),
+            exePath.parent_path().c_str(),
             &si,
             &pi)) {
         ::CloseHandle(pi.hThread);
@@ -196,7 +196,7 @@ DWORD WINAPI ServiceCtrlHandlerEx(DWORD control, DWORD eventType, LPVOID eventDa
 }
 
 void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
-    g_statusHandle = ::RegisterServiceCtrlHandlerExW(zeroframe::kServiceName, ServiceCtrlHandlerEx, nullptr);
+    g_statusHandle = ::RegisterServiceCtrlHandlerExW(kServiceName, ServiceCtrlHandlerEx, nullptr);
     if (!g_statusHandle) {
         return;
     }
@@ -214,8 +214,6 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
 
     ReportServiceStatus(SERVICE_RUNNING);
 
-    // If a user is already logged in when the service starts (e.g. just enabled in GUI),
-    // ensure ZeroFrame.exe is running in the active console session.
     const DWORD activeSession = ::WTSGetActiveConsoleSessionId();
     if (activeSession != 0 && activeSession != 0xFFFFFFFF) {
         QueueSessionLaunch(activeSession);
@@ -238,7 +236,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
                     sessionId = g_pendingSessions.front();
                     g_pendingSessions.pop_front();
                 }
-                LaunchZeroFrameInSession(sessionId);
+                LaunchVeloDeskInSession(sessionId);
             }
         } else {
             break;
@@ -253,34 +251,80 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     ReportServiceStatus(SERVICE_STOPPED);
 }
 
-bool InstallServiceCli() {
-    SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
-    if (!scm) {
-        std::wcerr << L"OpenSCManagerW failed (run as Administrator): "
-                   << zeroframe::FormatHResult(HRESULT_FROM_WIN32(::GetLastError())) << L"\n";
+bool StopAndDeleteServiceByName(SC_HANDLE scm, const wchar_t* serviceName, std::wstring* outError) {
+    SC_HANDLE svc = ::OpenServiceW(scm, serviceName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+    if (!svc) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
+            return true;
+        }
+        if (outError) *outError = L"OpenServiceW failed: " + FormatHResult(HRESULT_FROM_WIN32(err));
         return false;
     }
 
-    const std::wstring quotedPath = L"\"" + zeroframe::GetExecutablePath().wstring() + L"\"";
-    SC_HANDLE svc = ::OpenServiceW(scm, zeroframe::kServiceName, SERVICE_ALL_ACCESS);
+    SERVICE_STATUS status{};
+    ::ControlService(svc, SERVICE_CONTROL_STOP, &status);
+    for (int i = 0; i < 25; ++i) {
+        if (!::QueryServiceStatus(svc, &status) || status.dwCurrentState == SERVICE_STOPPED) {
+            break;
+        }
+        ::Sleep(100);
+    }
+
+    const bool ok = (::DeleteService(svc) != FALSE) || (::GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE);
+    if (!ok && outError) {
+        *outError = L"DeleteService failed: " + FormatHResult(HRESULT_FROM_WIN32(::GetLastError()));
+    }
+    ::CloseServiceHandle(svc);
+    return ok;
+}
+
+}  // namespace
+
+int RunAsWindowsService() {
+    const SERVICE_TABLE_ENTRYW dispatchTable[] = {
+        {const_cast<LPWSTR>(kServiceName), ServiceMain},
+        {nullptr, nullptr}
+    };
+
+    if (!::StartServiceCtrlDispatcherW(dispatchTable)) {
+        return 1;
+    }
+    return 0;
+}
+
+bool InstallVeloDeskService(std::wstring* outError) {
+    SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) {
+        if (outError) {
+            *outError = L"OpenSCManagerW failed (Administrator required): " +
+                        FormatHResult(HRESULT_FROM_WIN32(::GetLastError()));
+        }
+        return false;
+    }
+
+    // Clean up legacy ZeroFrameSvc if it was previously installed.
+    static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyServiceName, nullptr));
+
+    const std::wstring binCmd = L"\"" + GetExecutablePath().wstring() + L"\" --service";
+    SC_HANDLE svc = ::OpenServiceW(scm, kServiceName, SERVICE_ALL_ACCESS);
     if (!svc) {
         svc = ::CreateServiceW(
             scm,
-            zeroframe::kServiceName,
-            zeroframe::kServiceDisplayName,
+            kServiceName,
+            kServiceDisplayName,
             SERVICE_ALL_ACCESS,
             SERVICE_WIN32_OWN_PROCESS,
             SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
-            quotedPath.c_str(),
+            binCmd.c_str(),
             nullptr,
             nullptr,
             nullptr,
             nullptr,
             nullptr);
         if (!svc) {
-            std::wcerr << L"CreateServiceW failed: "
-                       << zeroframe::FormatHResult(HRESULT_FROM_WIN32(::GetLastError())) << L"\n";
+            if (outError) *outError = L"CreateServiceW failed: " + FormatHResult(HRESULT_FROM_WIN32(::GetLastError()));
             ::CloseServiceHandle(scm);
             return false;
         }
@@ -290,99 +334,51 @@ bool InstallServiceCli() {
             SERVICE_WIN32_OWN_PROCESS,
             SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
-            quotedPath.c_str(),
+            binCmd.c_str(),
             nullptr,
             nullptr,
             nullptr,
             nullptr,
             nullptr,
-            zeroframe::kServiceDisplayName);
+            kServiceDisplayName);
     }
 
     SERVICE_DESCRIPTIONW desc{};
     desc.lpDescription = const_cast<LPWSTR>(
-        L"Launches ZeroFrame.exe into user sessions immediately at logon for 0ms live wallpaper startup.");
+        L"Launches VeloDesk.exe into user sessions immediately at logon for 0ms live wallpaper startup.");
     ::ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
 
     ::StartServiceW(svc, 0, nullptr);
     ::CloseServiceHandle(svc);
     ::CloseServiceHandle(scm);
-    std::wcout << L"ZeroFrameSvc installed and started (SERVICE_AUTO_START).\n";
     return true;
 }
 
-bool UninstallServiceCli() {
+bool UninstallVeloDeskService(std::wstring* outError) {
     SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
-        std::wcerr << L"OpenSCManagerW failed (run as Administrator): "
-                   << zeroframe::FormatHResult(HRESULT_FROM_WIN32(::GetLastError())) << L"\n";
+        if (outError) {
+            *outError = L"OpenSCManagerW failed (Administrator required): " +
+                        FormatHResult(HRESULT_FROM_WIN32(::GetLastError()));
+        }
         return false;
     }
 
-    SC_HANDLE svc = ::OpenServiceW(scm, zeroframe::kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
-    if (!svc) {
-        const DWORD err = ::GetLastError();
-        ::CloseServiceHandle(scm);
-        if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
-            std::wcout << L"ZeroFrameSvc is not installed.\n";
-            return true;
-        }
-        std::wcerr << L"OpenServiceW failed: " << zeroframe::FormatHResult(HRESULT_FROM_WIN32(err)) << L"\n";
-        return false;
-    }
-
-    SERVICE_STATUS status{};
-    ::ControlService(svc, SERVICE_CONTROL_STOP, &status);
-    for (int i = 0; i < 20; ++i) {
-        if (!::QueryServiceStatus(svc, &status) || status.dwCurrentState == SERVICE_STOPPED) {
-            break;
-        }
-        ::Sleep(100);
-    }
-
-    const bool ok = (::DeleteService(svc) != FALSE);
-    if (!ok) {
-        std::wcerr << L"DeleteService failed: "
-                   << zeroframe::FormatHResult(HRESULT_FROM_WIN32(::GetLastError())) << L"\n";
-    } else {
-        std::wcout << L"ZeroFrameSvc uninstalled.\n";
-    }
-
-    ::CloseServiceHandle(svc);
+    // Clean up both VeloDeskSvc and any legacy ZeroFrameSvc.
+    static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyServiceName, nullptr));
+    const bool ok = StopAndDeleteServiceByName(scm, kServiceName, outError);
     ::CloseServiceHandle(scm);
     return ok;
 }
 
-}  // namespace
-
-int wmain(int argc, wchar_t* argv[]) {
-    if (argc > 1) {
-        const std::wstring arg = argv[1];
-        if (arg == L"--install") {
-            return InstallServiceCli() ? 0 : 1;
-        }
-        if (arg == L"--uninstall") {
-            return UninstallServiceCli() ? 0 : 1;
-        }
-        std::wcout << L"ZeroFrameSvc - Zero-Latency Session Launcher Service\n"
-                   << L"Usage:\n"
-                   << L"  ZeroFrameSvc.exe --install     Register and start Windows Service (Admin)\n"
-                   << L"  ZeroFrameSvc.exe --uninstall   Stop and remove Windows Service (Admin)\n";
-        return 0;
-    }
-
-    const SERVICE_TABLE_ENTRYW dispatchTable[] = {
-        {const_cast<LPWSTR>(zeroframe::kServiceName), ServiceMain},
-        {nullptr, nullptr}
-    };
-
-    if (!::StartServiceCtrlDispatcherW(dispatchTable)) {
-        const DWORD err = ::GetLastError();
-        if (err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
-            std::wcout << L"ZeroFrameSvc.exe is a Windows Service. Run with --install / --uninstall or toggle Instant Boot Mode inside ZeroFrame.exe.\n";
-        }
-        return 1;
-    }
-
-    return 0;
+bool IsVeloDeskServiceInstalled() noexcept {
+    SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = ::OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS);
+    const bool installed = (svc != nullptr);
+    if (svc) ::CloseServiceHandle(svc);
+    ::CloseServiceHandle(scm);
+    return installed;
 }
+
+}  // namespace velodesk

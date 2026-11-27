@@ -12,12 +12,12 @@
 #include <string>
 #include <thread>
 
-namespace zeroframe {
+namespace velodesk {
 
 /**
  * @brief Hardware-accelerated D3D11 + IMFMediaEngine playback engine supporting
  *        GPU pre-warming before WorkerW exists, zero-burst muted startup, VBlank pacing,
- *        and zero-GPU/CPU sleep when paused.
+ *        reusable ID3D11Texture2D swap-chain target, and zero-GPU/CPU sleep when paused.
  */
 class MediaEnginePlayer final {
 public:
@@ -30,10 +30,6 @@ public:
     [[nodiscard]] bool Initialize(HWND targetHwnd, UINT width, UINT height, std::wstring* outError = nullptr);
     void Shutdown();
 
-    /**
-     * @brief Loads videoPath with saved audio state applied BEFORE SetSource to avoid audio bursts.
-     * @param startPlaying If false (pre-warming mode), decodes & renders frame 0 into VRAM while paused.
-     */
     [[nodiscard]] bool LoadSource(
         const std::wstring& videoPath,
         bool muted,
@@ -58,6 +54,7 @@ public:
 private:
     [[nodiscard]] bool CreateDeviceAndSwapChain(HWND targetHwnd, UINT width, UINT height, std::wstring* outError);
     [[nodiscard]] bool CreateMediaEngine(std::wstring* outError);
+    [[nodiscard]] bool EnsureReusableBackBufferLocked();
     [[nodiscard]] bool RecoverLostDevice();
     void RenderThreadMain();
     void RenderSingleFrameLocked();
@@ -75,6 +72,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Multithread> d3dMultithread_;
     Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory_;
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain_;
+    // Reusable single ID3D11Texture2D render target for TransferVideoFrame (avoid per-frame GetBuffer churn).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> reusableBackBuffer_;
     Microsoft::WRL::ComPtr<IDXGIOutput> primaryOutput_;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgiDeviceManager_;
     Microsoft::WRL::ComPtr<IMFMediaEngine> mediaEngine_;
@@ -96,4 +95,4 @@ private:
     std::atomic<bool> deviceLost_{false};
 };
 
-}  // namespace zeroframe
+}  // namespace velodesk

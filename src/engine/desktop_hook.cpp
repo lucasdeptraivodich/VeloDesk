@@ -6,7 +6,7 @@
 
 #include <cwchar>
 
-namespace zeroframe {
+namespace velodesk {
 namespace {
 
 struct DefViewSearch {
@@ -73,7 +73,6 @@ BOOL CALLBACK EnumDefViewProc(HWND hwnd, LPARAM lParam) noexcept {
         return false;
     }
 
-    // Trigger Explorer to create/raise the desktop WorkerW host.
     DWORD_PTR msgRes = 0;
     ::SendMessageTimeoutW(progman, 0x052C, 0x0D, 0x1, SMTO_NORMAL, 250, &msgRes);
 
@@ -214,12 +213,10 @@ bool DesktopHook::CreateRenderWindow(
     const int width = outInfo.screenRect.right - outInfo.screenRect.left;
     const int height = outInfo.screenRect.bottom - outInfo.screenRect.top;
 
-    // Create unattached borderless WS_POPUP window (hidden until attached to WorkerW)
-    // so D3D11 + IMFMediaEngine can pre-warm GPU frames while explorer.exe boots.
     HWND hwnd = ::CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         kRenderWindowClass,
-        L"ZeroFrame Render Surface",
+        L"VeloDesk Render Surface",
         WS_POPUP,
         outInfo.screenRect.left,
         outInfo.screenRect.top,
@@ -379,4 +376,4 @@ bool DesktopHook::IsOnBatteryPower() noexcept {
     return sps.ACLineStatus == 0;
 }
 
-}  // namespace zeroframe
+}  // namespace velodesk

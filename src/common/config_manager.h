@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace zeroframe {
+namespace velodesk {
 
 struct WallpaperItem {
     std::wstring id;
@@ -33,6 +33,7 @@ class ConfigManager final {
 public:
     [[nodiscard]] static std::filesystem::path GetDataDir();
     [[nodiscard]] static std::filesystem::path GetLibraryDir();
+    [[nodiscard]] static std::filesystem::path GetCachedWallpaperPath();
     [[nodiscard]] static std::filesystem::path GetConfigPath();
 
     /**
@@ -41,15 +42,15 @@ public:
     [[nodiscard]] static std::wstring MakeWallpaperId(const std::wstring& videoPath);
 
     /**
-     * @brief Loads configuration & gallery items from %LocalAppData%\ZeroFrame\config.json.
+     * @brief Loads configuration & gallery items from %LocalAppData%\VeloDesk\config.json.
      *        Creates directory structure if absent.
      */
     static bool Load(AppConfig& outConfig, std::wstring* outError = nullptr);
 
     /**
-     * @brief Atomically writes %LocalAppData%\ZeroFrame\config.json.
+     * @brief Atomically writes %LocalAppData%\VeloDesk\config.json.
      */
     static bool Save(const AppConfig& config, std::wstring* outError = nullptr);
 };
 
-}  // namespace zeroframe
+}  // namespace velodesk

@@ -14,21 +14,21 @@
 #include <string>
 #include <string_view>
 
-namespace zeroframe {
+namespace velodesk {
 
 using Microsoft::WRL::ComPtr;
 
 // Global identifiers & IPC messages
-inline constexpr wchar_t kSingleInstanceMutex[] = L"Local\\ZeroFrame_InstanceMutex";
-inline constexpr wchar_t kControlWindowClass[] = L"ZeroFrame_ControlHiddenWindow";
-inline constexpr wchar_t kGuiWindowClass[] = L"ZeroFrame_Direct2DGuiWindow";
-inline constexpr wchar_t kRenderWindowClass[] = L"ZeroFrame_WallpaperRenderWindow";
-inline constexpr wchar_t kServiceName[] = L"ZeroFrameSvc";
-inline constexpr wchar_t kServiceDisplayName[] = L"ZeroFrame Instant Wallpaper Service";
-inline constexpr wchar_t kServiceExeName[] = L"ZeroFrameSvc.exe";
-inline constexpr wchar_t kAppExeName[] = L"ZeroFrame.exe";
+inline constexpr wchar_t kSingleInstanceMutex[] = L"Global\\VeloDeskSingleInstance";
+inline constexpr wchar_t kControlWindowClass[] = L"VeloDesk_ControlHiddenWindow";
+inline constexpr wchar_t kGuiWindowClass[] = L"VeloDesk_Direct2DGuiWindow";
+inline constexpr wchar_t kRenderWindowClass[] = L"VeloDesk_WallpaperRenderWindow";
+inline constexpr wchar_t kServiceName[] = L"VeloDeskSvc";
+inline constexpr wchar_t kLegacyServiceName[] = L"ZeroFrameSvc";
+inline constexpr wchar_t kServiceDisplayName[] = L"VeloDesk Instant Wallpaper Service";
+inline constexpr wchar_t kAppExeName[] = L"VeloDesk.exe";
 
-inline constexpr UINT WM_ZEROFRAME_SHOW_GUI = WM_APP + 10;
+inline constexpr UINT WM_VELODESK_SHOW_GUI = WM_APP + 10;
 
 /**
  * @brief RAII guard for COM apartment initialization.
@@ -210,4 +210,8 @@ private:
     return true;
 }
 
-}  // namespace zeroframe
+inline void TrimProcessWorkingSet() noexcept {
+    ::SetProcessWorkingSetSize(::GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+}
+
+}  // namespace velodesk

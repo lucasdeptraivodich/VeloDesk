@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace zeroframe {
+namespace velodesk {
 
 struct RuntimeStatus {
     bool hasActiveWallpaper = false;
@@ -41,13 +41,15 @@ struct GuiCallbacks {
     std::function<void()> onTogglePauseFullscreen;
     std::function<void()> onTogglePauseBattery;
     std::function<void()> onToggleFillMode;
+    std::function<void()> onGuiHidden;
     std::function<AppConfig()> queryConfig;
     std::function<RuntimeStatus()> queryStatus;
 };
 
 /**
- * @brief Hardware-accelerated Direct2D dark-mode configuration & gallery GUI.
- *        Discards D2D render target & thumbnail bitmaps when hidden to tray for 0 MB VRAM idle footprint.
+ * @brief Lazy-loaded hardware-accelerated Direct2D dark-mode GUI.
+ *        Does not allocate HWND, Direct2D factories, or thumbnail bitmaps in --autostart
+ *        until Show() is invoked, and releases all GPU/D2D resources on Hide() ([X] -> Tray).
  */
 class GuiWindow final {
 public:
@@ -57,7 +59,7 @@ public:
     GuiWindow(const GuiWindow&) = delete;
     GuiWindow& operator=(const GuiWindow&) = delete;
 
-    bool Create(HINSTANCE hInstance, GuiCallbacks callbacks, bool initiallyVisible);
+    void Initialize(HINSTANCE hInstance, GuiCallbacks callbacks);
     void Destroy();
     void Show();
     void Hide();
@@ -95,9 +97,10 @@ private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
+    bool EnsureWindowCreated();
     bool EnsureDeviceIndependentResources();
     bool EnsureRenderTarget();
-    void DiscardRenderTarget();
+    void ReleaseAllD2dResources();
     ID2D1Bitmap* GetOrLoadThumbnail(const std::wstring& id, const std::wstring& thumbPath);
 
     void ComputeLayout(const AppConfig& cfg);
@@ -106,8 +109,7 @@ private:
         const D2D1_RECT_F& rowRect,
         const wchar_t* title,
         bool checked,
-        bool hovered,
-        bool showShieldHint = false);
+        bool hovered);
 
     HitTarget HitTest(float dipX, float dipY, int* outCardIdx = nullptr) const noexcept;
     void UpdateVolumeFromDipX(float dipX);
@@ -115,6 +117,8 @@ private:
 
     HINSTANCE hInstance_ = nullptr;
     HWND hwnd_ = nullptr;
+    HICON iconBig_ = nullptr;
+    HICON iconSmall_ = nullptr;
     UINT dpi_ = 96;
     GuiCallbacks callbacks_;
 
@@ -133,7 +137,6 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> thumbCache_;
 
-    // Computed layout rects (in DIPs)
     float dipWidth_ = 920.0f;
     float dipHeight_ = 640.0f;
     float scrollY_ = 0.0f;
@@ -157,4 +160,4 @@ private:
     bool trackingMouseLeave_ = false;
 };
 
-}  // namespace zeroframe
+}  // namespace velodesk
