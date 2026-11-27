@@ -9,6 +9,12 @@
   Viết thuần bằng C++20, Win32 API, Direct3D 11, Direct2D và Windows Media Foundation — chỉ <b>1 file <code>VeloDesk.exe</code> duy nhất</b> (~500 KB).
 </p>
 
+<p align="center">
+  <a href="https://github.com/lucasdeptraivodich/VeloDesk/releases/latest">
+    <b>Tải ngay VeloDesk.exe (Releases)</b>
+  </a>
+</p>
+
 ---
 
 ## Điểm nổi bật
@@ -66,7 +72,7 @@ flowchart LR
 
 ## Hướng dẫn sử dụng
 
-1. Tải hoặc build file **`VeloDesk.exe`** (đặt vào một thư mục cố định, ví dụ `C:\Tools\VeloDesk\VeloDesk.exe`).
+1. Tải trực tiếp file **`VeloDesk.exe`** tại mục [**Releases**](https://github.com/lucasdeptraivodich/VeloDesk/releases/latest) (hoặc tự build từ mã nguồn bên dưới), sau đó đặt vào một thư mục cố định (ví dụ `C:\Tools\VeloDesk\VeloDesk.exe`).
 2. Nhấp đúp mở **`VeloDesk.exe`**:
    - **Thêm hình nền:** Kéo-thả trực tiếp file `.mp4` vào cửa sổ, hoặc bấm nút **+ Add MP4 Wallpaper**.
    - **Đổi / xóa hình nền:** Bấm vào hình thu nhỏ trong thư viện để đổi ngay; rê chuột vào thẻ và bấm dấu **×** ở góc trên để xóa.
