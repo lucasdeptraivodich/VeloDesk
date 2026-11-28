@@ -233,6 +233,7 @@ struct WinRtApartmentGuard final {
             WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGR;
             hr = frame->SetPixelFormat(&fmt);
         }
+        // Always use WriteSource so WIC converts 32bppBGR -> negotiated JPEG 24bppBGR (WritePixels would corrupt stride/color).
         if (SUCCEEDED(hr)) hr = frame->WriteSource(finalSource.Get(), nullptr);
         if (SUCCEEDED(hr)) hr = frame->Commit();
         if (SUCCEEDED(hr)) hr = encoder->Commit();
@@ -733,8 +734,7 @@ void SyncLockScreenForWallpaperAsync(
         bool regeneratedCache = false;
         std::wstring extractErr;
 
-        if ((!cacheValid || userInitiated) &&
-            allowRegenerateCache &&
+        if ((!cacheValid || allowRegenerateCache) &&
             !videoPath.empty() &&
             std::filesystem::exists(videoPath, ec)) {
             std::wstring tempErr;

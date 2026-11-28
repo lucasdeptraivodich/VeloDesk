@@ -15,11 +15,14 @@ struct WallpaperItem {
     bool isLivePhoto = false;
 };
 
+inline constexpr int kCurrentCacheFormatVersion = 2;
+
 struct AppConfig {
     std::wstring activeId;
     std::wstring activeVideoPath;
     std::wstring activeThumbPath;
     std::wstring syncedLockWallpaperId;
+    int cacheFormatVersion = 0;
 
     bool muted = true;
     double volume = 0.50;

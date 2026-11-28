@@ -264,13 +264,14 @@ void ScheduleLockScreenSync(
 void OpenControlGui(VeloDeskApp& app) {
     app.gui.Show();
     if (app.config.syncLockScreen && !app.config.activeVideoPath.empty()) {
-        const bool idMatches =
+        const bool cacheUpToDate =
+            (app.config.cacheFormatVersion >= velodesk::kCurrentCacheFormatVersion) &&
             !app.config.activeId.empty() &&
             (app.config.syncedLockWallpaperId == app.config.activeId);
         ScheduleLockScreenSync(
             app,
-            /*onlyIfNeeded=*/idMatches,
-            /*allowRegenerateCache=*/!idMatches,
+            /*onlyIfNeeded=*/cacheUpToDate,
+            /*allowRegenerateCache=*/!cacheUpToDate,
             /*userInitiated=*/false);
     }
 }
@@ -281,7 +282,6 @@ void ActivateWallpaperItem(VeloDeskApp& app, const velodesk::WallpaperItem& item
     app.config.activeThumbPath = item.thumbPath;
     app.config.syncedLockWallpaperId.clear();
     app.config.userPaused = false;
-    velodesk::ConfigManager::Save(app.config);
 
     // Prepare full-resolution cached_first_frame.jpg (preferring Live Photo still image if available),
     // then apply Desktop & Lock Screen asynchronously on a detached background thread.
@@ -290,6 +290,7 @@ void ActivateWallpaperItem(VeloDeskApp& app, const velodesk::WallpaperItem& item
         std::wstring err;
         if (velodesk::ExtractWallpaperPreviewToJpeg(
                 item.stillImagePath, item.videoPath, fullResPath.wstring(), 0, 0.92f, &err)) {
+            app.config.cacheFormatVersion = velodesk::kCurrentCacheFormatVersion;
             velodesk::ApplyDesktopWallpaper(
                 fullResPath.wstring(), app.config.syncLockScreen, nullptr, app.controlHwnd, item.id, false);
         } else if (!item.thumbPath.empty() && std::filesystem::exists(item.thumbPath)) {
@@ -297,6 +298,7 @@ void ActivateWallpaperItem(VeloDeskApp& app, const velodesk::WallpaperItem& item
                 item.thumbPath, app.config.syncLockScreen, nullptr, app.controlHwnd, item.id, false);
         }
     }
+    velodesk::ConfigManager::Save(app.config);
 
     EnsureEngineStartedAndLoad(app, false);
     if (app.engineInitialized && !app.surfaceInfo.attached && app.controlHwnd) {
@@ -569,10 +571,18 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             if (result->succeeded) {
+                bool dirty = false;
+                if (app->config.cacheFormatVersion < velodesk::kCurrentCacheFormatVersion) {
+                    app->config.cacheFormatVersion = velodesk::kCurrentCacheFormatVersion;
+                    dirty = true;
+                }
                 if (!result->wallpaperId.empty() &&
                     result->wallpaperId == app->config.activeId &&
                     app->config.syncedLockWallpaperId != result->wallpaperId) {
                     app->config.syncedLockWallpaperId = result->wallpaperId;
+                    dirty = true;
+                }
+                if (dirty) {
                     velodesk::ConfigManager::Save(app->config);
                 }
                 if (result->userInitiated) {
