@@ -7,14 +7,24 @@
 #include <mfreadwrite.h>
 #include <wincodec.h>
 
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.System.UserProfile.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace velodesk {
 namespace {
+
+std::atomic<uint64_t> g_wallpaperApplySeq{0};
+std::mutex g_wallpaperApplyMutex;
 
 struct MfScopeGuard final {
     bool ok = false;
@@ -39,6 +49,23 @@ struct BufferLock1DGuard final {
     bool locked = false;
     ~BufferLock1DGuard() {
         if (locked && buf1d) buf1d->Unlock();
+    }
+};
+
+struct WinRtApartmentGuard final {
+    bool initialized = false;
+    WinRtApartmentGuard() noexcept {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            initialized = true;
+        } catch (...) {
+            initialized = false;
+        }
+    }
+    ~WinRtApartmentGuard() {
+        if (initialized) {
+            winrt::uninit_apartment();
+        }
     }
 };
 
@@ -73,6 +100,145 @@ struct BufferLock1DGuard final {
             outStride = static_cast<LONG>(outW * 4);
         }
     }
+    return true;
+}
+
+[[nodiscard]] WICBitmapTransformOptions QueryExifTransform(IWICBitmapFrameDecode* frame) noexcept {
+    ComPtr<IWICMetadataQueryReader> metaReader;
+    if (FAILED(frame->GetMetadataQueryReader(&metaReader)) || !metaReader) {
+        return WICBitmapTransformRotate0;
+    }
+
+    PROPVARIANT pv{};
+    ::PropVariantInit(&pv);
+    HRESULT hr = metaReader->GetMetadataByName(L"System.Photo.Orientation", &pv);
+    if (FAILED(hr)) {
+        ::PropVariantClear(&pv);
+        hr = metaReader->GetMetadataByName(L"/app1/ifd/{ushort=274}", &pv);
+    }
+
+    USHORT orientation = 1;
+    if (SUCCEEDED(hr)) {
+        if (pv.vt == VT_UI2) orientation = pv.uiVal;
+        else if (pv.vt == VT_UI4) orientation = static_cast<USHORT>(pv.ulVal);
+    }
+    ::PropVariantClear(&pv);
+
+    switch (orientation) {
+        case 2: return WICBitmapTransformFlipHorizontal;
+        case 3: return WICBitmapTransformRotate180;
+        case 4: return WICBitmapTransformFlipVertical;
+        case 6: return WICBitmapTransformRotate90;
+        case 8: return WICBitmapTransformRotate270;
+        default: return WICBitmapTransformRotate0;
+    }
+}
+
+[[nodiscard]] bool EncodeWicSourceToJpeg(
+    IWICImagingFactory* wicFactory,
+    IWICBitmapSource* source,
+    const std::wstring& outputJpegPath,
+    UINT maxWidth,
+    float jpegQuality,
+    std::wstring* outError) {
+
+    if (!wicFactory || !source) {
+        return false;
+    }
+
+    UINT origW = 0;
+    UINT origH = 0;
+    HRESULT hr = source->GetSize(&origW, &origH);
+    if (FAILED(hr) || origW == 0 || origH == 0) {
+        if (outError) *outError = L"Invalid WIC source dimensions: " + FormatHResult(hr);
+        return false;
+    }
+
+    ComPtr<IWICBitmapSource> finalSource = source;
+    UINT finalW = origW;
+    UINT finalH = origH;
+
+    if (maxWidth > 0 && origW > maxWidth) {
+        finalW = maxWidth;
+        finalH = std::max(1u, static_cast<UINT>((static_cast<uint64_t>(origH) * finalW) / origW));
+        ComPtr<IWICBitmapScaler> scaler;
+        hr = wicFactory->CreateBitmapScaler(&scaler);
+        if (SUCCEEDED(hr)) {
+            hr = scaler->Initialize(source, finalW, finalH, WICBitmapInterpolationModeFant);
+        }
+        if (FAILED(hr)) {
+            if (outError) *outError = L"IWICBitmapScaler failed: " + FormatHResult(hr);
+            return false;
+        }
+        finalSource = scaler;
+    }
+
+    const std::filesystem::path outPath(outputJpegPath);
+    if (outPath.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(outPath.parent_path(), ec);
+    }
+    const std::filesystem::path tmpPath = outPath.wstring() + L".tmp";
+
+    {
+        ComPtr<IWICStream> stream;
+        hr = wicFactory->CreateStream(&stream);
+        if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(tmpPath.c_str(), GENERIC_WRITE);
+        if (FAILED(hr)) {
+            if (outError) *outError = L"IWICStream failed: " + FormatHResult(hr);
+            return false;
+        }
+
+        ComPtr<IWICBitmapEncoder> encoder;
+        hr = wicFactory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder);
+        if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+        if (FAILED(hr)) {
+            if (outError) *outError = L"IWICBitmapEncoder failed: " + FormatHResult(hr);
+            return false;
+        }
+
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> bag;
+        hr = encoder->CreateNewFrame(&frame, &bag);
+        if (FAILED(hr)) {
+            if (outError) *outError = L"CreateNewFrame failed: " + FormatHResult(hr);
+            return false;
+        }
+
+        if (bag) {
+            PROPBAG2 opt{};
+            opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+            VARIANT val{};
+            ::VariantInit(&val);
+            val.vt = VT_R4;
+            val.fltVal = std::clamp(jpegQuality, 0.1f, 1.0f);
+            bag->Write(1, &opt, &val);
+            ::VariantClear(&val);
+        }
+
+        hr = frame->Initialize(bag.Get());
+        if (SUCCEEDED(hr)) hr = frame->SetSize(finalW, finalH);
+        if (SUCCEEDED(hr)) {
+            WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGR;
+            hr = frame->SetPixelFormat(&fmt);
+        }
+        if (SUCCEEDED(hr)) hr = frame->WriteSource(finalSource.Get(), nullptr);
+        if (SUCCEEDED(hr)) hr = frame->Commit();
+        if (SUCCEEDED(hr)) hr = encoder->Commit();
+        if (FAILED(hr)) {
+            ::DeleteFileW(tmpPath.c_str());
+            if (outError) *outError = L"WIC JPEG commit failed: " + FormatHResult(hr);
+            return false;
+        }
+    }
+
+    if (!::MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = ::GetLastError();
+        ::DeleteFileW(tmpPath.c_str());
+        if (outError) *outError = L"MoveFileExW failed: " + FormatHResult(HRESULT_FROM_WIN32(err));
+        return false;
+    }
+
     return true;
 }
 
@@ -236,125 +402,166 @@ bool ExtractFirstFrameToJpeg(
         writeStride = rowBytes;
     }
 
-    const std::filesystem::path outPath(outputJpegPath);
-    if (outPath.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(outPath.parent_path(), ec);
-    }
-    const std::filesystem::path tmpPath = outPath.wstring() + L".tmp";
-
-    {
-        ComPtr<IWICImagingFactory> wicFactory;
-        hr = ::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
-        if (FAILED(hr)) {
-            if (outError) *outError = L"CoCreateInstance(CLSID_WICImagingFactory) failed: " + FormatHResult(hr);
-            return false;
-        }
-
-        ComPtr<IWICStream> stream;
-        hr = wicFactory->CreateStream(&stream);
-        if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(tmpPath.c_str(), GENERIC_WRITE);
-        if (FAILED(hr)) {
-            if (outError) *outError = L"IWICStream failed: " + FormatHResult(hr);
-            return false;
-        }
-
-        ComPtr<IWICBitmapEncoder> encoder;
-        hr = wicFactory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder);
-        if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
-        if (FAILED(hr)) {
-            if (outError) *outError = L"IWICBitmapEncoder failed: " + FormatHResult(hr);
-            return false;
-        }
-
-        ComPtr<IWICBitmapFrameEncode> frame;
-        ComPtr<IPropertyBag2> bag;
-        hr = encoder->CreateNewFrame(&frame, &bag);
-        if (FAILED(hr)) {
-            if (outError) *outError = L"CreateNewFrame failed: " + FormatHResult(hr);
-            return false;
-        }
-
-        if (bag) {
-            PROPBAG2 opt{};
-            opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
-            VARIANT val{};
-            ::VariantInit(&val);
-            val.vt = VT_R4;
-            val.fltVal = std::clamp(jpegQuality, 0.1f, 1.0f);
-            bag->Write(1, &opt, &val);
-            ::VariantClear(&val);
-        }
-
-        hr = frame->Initialize(bag.Get());
-
-        if (SUCCEEDED(hr) && maxWidth > 0 && width > maxWidth) {
-            // RAM/Disk optimization: downscale library preview thumbnails to maxWidth (e.g. 320px).
-            const UINT targetW = maxWidth;
-            const UINT targetH = std::max(1u, static_cast<UINT>((static_cast<uint64_t>(height) * targetW) / width));
-
-            ComPtr<IWICBitmap> srcBmp;
-            hr = wicFactory->CreateBitmapFromMemory(
-                width,
-                height,
-                GUID_WICPixelFormat32bppBGR,
-                writeStride,
-                writeStride * height,
-                writePtr,
-                &srcBmp);
-
-            ComPtr<IWICBitmapScaler> scaler;
-            if (SUCCEEDED(hr)) hr = wicFactory->CreateBitmapScaler(&scaler);
-            if (SUCCEEDED(hr)) hr = scaler->Initialize(srcBmp.Get(), targetW, targetH, WICBitmapInterpolationModeFant);
-            if (SUCCEEDED(hr)) hr = frame->SetSize(targetW, targetH);
-            if (SUCCEEDED(hr)) {
-                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGR;
-                hr = frame->SetPixelFormat(&fmt);
-            }
-            if (SUCCEEDED(hr)) hr = frame->WriteSource(scaler.Get(), nullptr);
-        } else {
-            if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
-            if (SUCCEEDED(hr)) {
-                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGR;
-                hr = frame->SetPixelFormat(&fmt);
-            }
-            if (SUCCEEDED(hr)) hr = frame->WritePixels(height, writeStride, writeStride * height, writePtr);
-        }
-
-        if (SUCCEEDED(hr)) hr = frame->Commit();
-        if (SUCCEEDED(hr)) hr = encoder->Commit();
-        if (FAILED(hr)) {
-            ::DeleteFileW(tmpPath.c_str());
-            if (outError) *outError = L"WIC JPEG commit failed: " + FormatHResult(hr);
-            return false;
-        }
-    }
-
-    if (!::MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD err = ::GetLastError();
-        ::DeleteFileW(tmpPath.c_str());
-        if (outError) *outError = L"MoveFileExW failed: " + FormatHResult(HRESULT_FROM_WIN32(err));
+    ComPtr<IWICImagingFactory> wicFactory;
+    hr = ::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
+    if (FAILED(hr)) {
+        if (outError) *outError = L"CoCreateInstance(CLSID_WICImagingFactory) failed: " + FormatHResult(hr);
         return false;
     }
 
-    return true;
+    ComPtr<IWICBitmap> srcBmp;
+    hr = wicFactory->CreateBitmapFromMemory(
+        width,
+        height,
+        GUID_WICPixelFormat32bppBGR,
+        writeStride,
+        writeStride * height,
+        writePtr,
+        &srcBmp);
+    if (FAILED(hr)) {
+        if (outError) *outError = L"CreateBitmapFromMemory failed: " + FormatHResult(hr);
+        return false;
+    }
+
+    return EncodeWicSourceToJpeg(wicFactory.Get(), srcBmp.Get(), outputJpegPath, maxWidth, jpegQuality, outError);
 }
 
-bool ApplyDesktopWallpaper(const std::wstring& imagePath, std::wstring* outError) {
-    std::error_code ec;
-    const std::wstring absPath = std::filesystem::absolute(imagePath, ec).wstring();
-    const std::wstring& target = absPath.empty() ? imagePath : absPath;
+bool ExtractStillImageToJpeg(
+    const std::wstring& stillImagePath,
+    const std::wstring& outputJpegPath,
+    UINT maxWidth,
+    float jpegQuality,
+    std::wstring* outError) {
 
-    if (!::SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            const_cast<LPWSTR>(target.c_str()),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)) {
-        if (outError) {
-            *outError = L"SystemParametersInfoW failed: " + FormatHResult(HRESULT_FROM_WIN32(::GetLastError()));
-        }
+    if (!std::filesystem::exists(stillImagePath)) {
+        if (outError) *outError = L"Still image not found: " + stillImagePath;
         return false;
     }
+
+    ComInitializer comInit(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!comInit) {
+        if (outError) *outError = L"CoInitializeEx failed: " + FormatHResult(comInit.result());
+        return false;
+    }
+
+    ComPtr<IWICImagingFactory> wicFactory;
+    HRESULT hr = ::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
+    if (FAILED(hr)) {
+        if (outError) *outError = L"CoCreateInstance(CLSID_WICImagingFactory) failed: " + FormatHResult(hr);
+        return false;
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = wicFactory->CreateDecoderFromFilename(
+        stillImagePath.c_str(),
+        nullptr,
+        GENERIC_READ,
+        WICDecodeMetadataCacheOnLoad,
+        &decoder);
+    if (FAILED(hr)) {
+        if (outError) *outError = L"WIC CreateDecoderFromFilename failed: " + FormatHResult(hr);
+        return false;
+    }
+
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr)) {
+        if (outError) *outError = L"WIC GetFrame failed: " + FormatHResult(hr);
+        return false;
+    }
+
+    ComPtr<IWICBitmapSource> orientedSource = frame;
+    const WICBitmapTransformOptions exifTransform = QueryExifTransform(frame.Get());
+    if (exifTransform != WICBitmapTransformRotate0) {
+        ComPtr<IWICBitmapFlipRotator> rotator;
+        if (SUCCEEDED(wicFactory->CreateBitmapFlipRotator(&rotator)) &&
+            SUCCEEDED(rotator->Initialize(frame.Get(), exifTransform))) {
+            orientedSource = rotator;
+        }
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    hr = wicFactory->CreateFormatConverter(&converter);
+    if (SUCCEEDED(hr)) {
+        hr = converter->Initialize(
+            orientedSource.Get(),
+            GUID_WICPixelFormat32bppBGR,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeCustom);
+    }
+    if (FAILED(hr)) {
+        if (outError) *outError = L"WIC format conversion failed: " + FormatHResult(hr);
+        return false;
+    }
+
+    return EncodeWicSourceToJpeg(wicFactory.Get(), converter.Get(), outputJpegPath, maxWidth, jpegQuality, outError);
+}
+
+bool ExtractWallpaperPreviewToJpeg(
+    const std::wstring& stillImagePath,
+    const std::wstring& videoPath,
+    const std::wstring& outputJpegPath,
+    UINT maxWidth,
+    float jpegQuality,
+    std::wstring* outError) {
+
+    if (!stillImagePath.empty() && std::filesystem::exists(stillImagePath)) {
+        std::wstring stillErr;
+        if (ExtractStillImageToJpeg(stillImagePath, outputJpegPath, maxWidth, jpegQuality, &stillErr)) {
+            return true;
+        }
+        // Automatic fallback if system lacks HEIF/HEIC WIC codec -> decode frame 00:00.000 from .MOV.
+    }
+
+    return ExtractFirstFrameToJpeg(videoPath, outputJpegPath, maxWidth, jpegQuality, outError);
+}
+
+bool ApplyDesktopWallpaper(const std::wstring& imagePath, bool syncLockScreen, std::wstring* outError) {
+    if (imagePath.empty() || !std::filesystem::exists(imagePath)) {
+        if (outError) *outError = L"Wallpaper image not found: " + imagePath;
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::path absPathObj = std::filesystem::absolute(imagePath, ec);
+    absPathObj.make_preferred();
+    const std::wstring absPath = absPathObj.empty() ? imagePath : absPathObj.wstring();
+    const uint64_t seq = g_wallpaperApplySeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    // Run both SystemParametersInfoW and C++/WinRT LockScreen::SetImageFileAsync asynchronously
+    // on a detached background thread so UI interaction remains instantaneous without any hitch.
+    std::thread([absPath, syncLockScreen, seq]() {
+        std::lock_guard lock(g_wallpaperApplyMutex);
+        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
+            return;
+        }
+
+        ::SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            const_cast<LPWSTR>(absPath.c_str()),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+
+        if (syncLockScreen && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+            WinRtApartmentGuard winrtGuard;
+            if (winrtGuard.initialized) {
+                try {
+                    const auto storageFile =
+                        winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(absPath).get();
+                    if (storageFile && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+                        winrt::Windows::System::UserProfile::LockScreen::SetImageFileAsync(storageFile).get();
+                    }
+                } catch (...) {
+                    // Ignore LockScreen policy/permission errors cleanly on restricted systems.
+                }
+            }
+        }
+
+        TrimProcessWorkingSet();
+    }).detach();
+
     return true;
 }
 

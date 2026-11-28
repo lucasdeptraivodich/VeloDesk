@@ -20,6 +20,8 @@ namespace {
 
 constexpr UINT_PTR kUiRefreshTimerId = 1;
 constexpr UINT kUiRefreshIntervalMs = 500;
+constexpr UINT_PTR kNoticeTimerId = 2;
+constexpr UINT kNoticeDurationMs = 6000;
 
 [[nodiscard]] bool PointInRect(float x, float y, const D2D1_RECT_F& r) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -40,12 +42,13 @@ void EnableDarkTitleBar(HWND hwnd) noexcept {
     }
 }
 
-[[nodiscard]] bool IsSupportedVideoExtension(const std::filesystem::path& p) {
+[[nodiscard]] bool IsSupportedInputExtension(const std::filesystem::path& p) {
     std::wstring ext = p.extension().wstring();
     for (wchar_t& c : ext) {
         c = static_cast<wchar_t>(std::towlower(c));
     }
-    return ext == L".mp4" || ext == L".m4v" || ext == L".mov";
+    return ext == L".mp4" || ext == L".mov" || ext == L".m4v" ||
+           ext == L".heic" || ext == L".jpg" || ext == L".jpeg";
 }
 
 }  // namespace
@@ -96,8 +99,8 @@ bool GuiWindow::EnsureWindowCreated() {
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        920,
-        640,
+        1020,
+        660,
         nullptr,
         nullptr,
         hInstance_,
@@ -111,8 +114,8 @@ bool GuiWindow::EnsureWindowCreated() {
     if (iconSmall_) ::SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
 
     dpi_ = ::GetDpiForWindow(hwnd_);
-    const int physW = ::MulDiv(920, static_cast<int>(dpi_), 96);
-    const int physH = ::MulDiv(640, static_cast<int>(dpi_), 96);
+    const int physW = ::MulDiv(1020, static_cast<int>(dpi_), 96);
+    const int physH = ::MulDiv(660, static_cast<int>(dpi_), 96);
     ::SetWindowPos(hwnd_, nullptr, 0, 0, physW, physH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     EnableDarkTitleBar(hwnd_);
@@ -149,9 +152,9 @@ void GuiWindow::Show() {
 void GuiWindow::Hide() {
     if (!hwnd_) return;
     ::KillTimer(hwnd_, kUiRefreshTimerId);
+    ::KillTimer(hwnd_, kNoticeTimerId);
     ::ShowWindow(hwnd_, SW_HIDE);
 
-    // RAM optimization: release all ID2D1Bitmap thumbnails, render target, and D2D/WIC factories when hidden.
     ReleaseAllD2dResources();
     if (callbacks_.onGuiHidden) {
         callbacks_.onGuiHidden();
@@ -161,6 +164,28 @@ void GuiWindow::Hide() {
 void GuiWindow::Refresh() {
     if (hwnd_ && ::IsWindowVisible(hwnd_)) {
         ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void GuiWindow::SetNotice(const std::wstring& text) {
+    noticeText_ = text;
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+        if (!noticeText_.empty()) {
+            ::SetTimer(hwnd_, kNoticeTimerId, kNoticeDurationMs, nullptr);
+        } else {
+            ::KillTimer(hwnd_, kNoticeTimerId);
+        }
+        Refresh();
+    }
+}
+
+void GuiWindow::ClearNotice() {
+    if (!noticeText_.empty()) {
+        noticeText_.clear();
+        if (hwnd_ && ::IsWindow(hwnd_)) {
+            ::KillTimer(hwnd_, kNoticeTimerId);
+            Refresh();
+        }
     }
 }
 
@@ -210,8 +235,9 @@ bool GuiWindow::EnsureDeviceIndependentResources() {
 
     return makeFmt(21.0f, DWRITE_FONT_WEIGHT_BOLD, titleFormat_) &&
            makeFmt(12.0f, DWRITE_FONT_WEIGHT_NORMAL, subtitleFormat_) &&
-           makeFmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, sectionFormat_) &&
+           makeFmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, sectionFormat_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER) &&
            makeFmt(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, bodyFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
+           makeFmt(11.5f, DWRITE_FONT_WEIGHT_MEDIUM, switchFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
            makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, smallFormat_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER) &&
            makeFmt(10.5f, DWRITE_FONT_WEIGHT_BOLD, badgeFormat_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
@@ -259,6 +285,7 @@ void GuiWindow::ReleaseAllD2dResources() {
     subtitleFormat_.Reset();
     sectionFormat_.Reset();
     bodyFormat_.Reset();
+    switchFormat_.Reset();
     smallFormat_.Reset();
     badgeFormat_.Reset();
     wicFactory_.Reset();
@@ -316,7 +343,7 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
     const float headerH = 74.0f;
     const float dockH = 148.0f;
 
-    addBtnRect_ = D2D1::RectF(dipWidth_ - pad - 186.0f, 18.0f, dipWidth_ - pad, 54.0f);
+    addBtnRect_ = D2D1::RectF(dipWidth_ - pad - 168.0f, 18.0f, dipWidth_ - pad, 54.0f);
     galleryAreaRect_ = D2D1::RectF(pad, headerH + 6.0f, dipWidth_ - pad, std::max(headerH + 140.0f, dipHeight_ - dockH - 10.0f));
     dockRect_ = D2D1::RectF(0.0f, dipHeight_ - dockH, dipWidth_, dipHeight_);
 
@@ -349,24 +376,28 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
         cl.id = cfg.library[static_cast<size_t>(i)].id;
         cl.name = cfg.library[static_cast<size_t>(i)].name;
         cl.thumbPath = cfg.library[static_cast<size_t>(i)].thumbPath;
+        cl.isLivePhoto = cfg.library[static_cast<size_t>(i)].isLivePhoto;
         cl.active = (!cfg.activeId.empty() && cfg.library[static_cast<size_t>(i)].id == cfg.activeId);
         cards_.push_back(std::move(cl));
     }
 
+    // Left column in bottom dock: Play/Pause, Mute, Fill/Fit + Volume Slider
     const float dy = dockRect_.top + 20.0f;
-    playPauseRect_ = D2D1::RectF(pad, dy, pad + 124.0f, dy + 38.0f);
-    muteRect_ = D2D1::RectF(pad + 136.0f, dy, pad + 242.0f, dy + 38.0f);
-    volumeTrackRect_ = D2D1::RectF(pad, dy + 56.0f, pad + 206.0f, dy + 80.0f);
+    playPauseRect_ = D2D1::RectF(pad, dy, pad + 100.0f, dy + 38.0f);
+    muteRect_ = D2D1::RectF(pad + 108.0f, dy, pad + 196.0f, dy + 38.0f);
+    fillModeBtnRect_ = D2D1::RectF(pad + 204.0f, dy, pad + 292.0f, dy + 38.0f);
+    volumeTrackRect_ = D2D1::RectF(pad, dy + 56.0f, pad + 242.0f, dy + 80.0f);
 
-    const float rightColX = std::max(pad + 290.0f, dipWidth_ * 0.40f);
-    const float rightTotalW = std::max(360.0f, dipWidth_ - pad - rightColX);
-    const float colGap = 20.0f;
+    // Right column in bottom dock: 2x2 grid of 1-click toggles
+    const float rightColX = std::max(pad + 312.0f, dipWidth_ * 0.34f);
+    const float rightTotalW = std::max(400.0f, dipWidth_ - pad - rightColX);
+    const float colGap = 16.0f;
     const float switchColW = (rightTotalW - colGap) * 0.5f;
 
     toggleBootRect_ = D2D1::RectF(rightColX, dy - 2.0f, rightColX + switchColW, dy + 42.0f);
     toggleFullscreenRect_ = D2D1::RectF(rightColX + switchColW + colGap, dy - 2.0f, rightColX + rightTotalW, dy + 42.0f);
     toggleBatteryRect_ = D2D1::RectF(rightColX, dy + 54.0f, rightColX + switchColW, dy + 98.0f);
-    toggleFillRect_ = D2D1::RectF(rightColX + switchColW + colGap, dy + 54.0f, rightColX + rightTotalW, dy + 98.0f);
+    toggleLockSyncRect_ = D2D1::RectF(rightColX + switchColW + colGap, dy + 54.0f, rightColX + rightTotalW, dy + 98.0f);
 }
 
 void GuiWindow::DrawToggleSwitch(
@@ -381,9 +412,9 @@ void GuiWindow::DrawToggleSwitch(
     brush_->SetColor(HexColor(checked ? 0x3B82F6 : 0x2D3548, checked ? 0.55f : 1.0f));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rowRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
 
-    const float pillW = 38.0f;
+    const float pillW = 36.0f;
     const float pillH = 20.0f;
-    const float pillX = rowRect.right - 12.0f - pillW;
+    const float pillX = rowRect.right - 10.0f - pillW;
     const float pillY = (rowRect.top + rowRect.bottom - pillH) * 0.5f;
     const D2D1_RECT_F pillRect = D2D1::RectF(pillX, pillY, pillX + pillW, pillY + pillH);
 
@@ -396,9 +427,9 @@ void GuiWindow::DrawToggleSwitch(
     brush_->SetColor(HexColor(0xFFFFFF));
     renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), knobR, knobR), brush_.Get());
 
-    const D2D1_RECT_F textRect = D2D1::RectF(rowRect.left + 12.0f, rowRect.top, pillRect.left - 8.0f, rowRect.bottom);
+    const D2D1_RECT_F textRect = D2D1::RectF(rowRect.left + 10.0f, rowRect.top, pillRect.left - 8.0f, rowRect.bottom);
     brush_->SetColor(HexColor(0xE5E7EB));
-    renderTarget_->DrawTextW(title, static_cast<UINT32>(::wcslen(title)), bodyFormat_.Get(), textRect, brush_.Get());
+    renderTarget_->DrawTextW(title, static_cast<UINT32>(::wcslen(title)), switchFormat_.Get(), textRect, brush_.Get());
 }
 
 void GuiWindow::Render() {
@@ -421,11 +452,27 @@ void GuiWindow::Render() {
         kTitle.data(), static_cast<UINT32>(kTitle.size()),
         titleFormat_.Get(), D2D1::RectF(pad, 12.0f, 180.0f, 44.0f), brush_.Get());
 
-    constexpr std::wstring_view kSubtitle = L"Zero-latency Windows 10/11 live wallpaper  \u2022  Drag & drop .mp4 files anywhere";
-    brush_->SetColor(HexColor(0x9CA3AF));
-    renderTarget_->DrawTextW(
-        kSubtitle.data(), static_cast<UINT32>(kSubtitle.size()),
-        subtitleFormat_.Get(), D2D1::RectF(pad, 44.0f, addBtnRect_.left - 16.0f, 64.0f), brush_.Get());
+    if (!noticeText_.empty()) {
+        const D2D1_RECT_F noticeRect = D2D1::RectF(pad, 43.0f, addBtnRect_.left - 16.0f, 67.0f);
+        brush_->SetColor(HexColor(0xF59E0B, 0.16f));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(noticeRect, 6.0f, 6.0f), brush_.Get());
+        brush_->SetColor(HexColor(0xF59E0B, 0.70f));
+        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(noticeRect, 6.0f, 6.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(HexColor(0xFCD34D));
+        renderTarget_->DrawTextW(
+            noticeText_.c_str(),
+            static_cast<UINT32>(noticeText_.size()),
+            subtitleFormat_.Get(),
+            D2D1::RectF(noticeRect.left + 10.0f, noticeRect.top, noticeRect.right - 10.0f, noticeRect.bottom),
+            brush_.Get());
+    } else {
+        constexpr std::wstring_view kSubtitle =
+            L"K\u00e9o-th\u1ea3 Video (.mp4, .mov) ho\u1eb7c Live Photo (.heic/.jpg + .mov) v\u00e0o \u0111\u00e2y";
+        brush_->SetColor(HexColor(0x9CA3AF));
+        renderTarget_->DrawTextW(
+            kSubtitle.data(), static_cast<UINT32>(kSubtitle.size()),
+            subtitleFormat_.Get(), D2D1::RectF(pad, 44.0f, addBtnRect_.left - 16.0f, 64.0f), brush_.Get());
+    }
 
     const wchar_t* badgeText = L"IDLE";
     uint32_t badgeHex = 0x374151;
@@ -462,16 +509,14 @@ void GuiWindow::Render() {
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get(), 1.0f);
     renderTarget_->DrawTextW(badgeText, static_cast<UINT32>(::wcslen(badgeText)), badgeFormat_.Get(), statusPill, brush_.Get());
 
-    const bool addHovered = (hoverTarget_ == HitTarget::AddMp4Btn);
+    const bool addHovered = (hoverTarget_ == HitTarget::AddBtn);
     brush_->SetColor(HexColor(addHovered ? 0x60A5FA : 0x3B82F6));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(addBtnRect_, 8.0f, 8.0f), brush_.Get());
     brush_->SetColor(HexColor(0xFFFFFF));
-    constexpr std::wstring_view kAddBtn = L"+ Add MP4 Wallpaper";
+    constexpr std::wstring_view kAddBtn = L"+ Th\u00eam h\u00ecnh n\u1ec1n";
     renderTarget_->DrawTextW(
         kAddBtn.data(), static_cast<UINT32>(kAddBtn.size()),
-        sectionFormat_.Get(),
-        D2D1::RectF(addBtnRect_.left + 16.0f, addBtnRect_.top, addBtnRect_.right - 8.0f, addBtnRect_.bottom),
-        brush_.Get());
+        sectionFormat_.Get(), addBtnRect_, brush_.Get());
 
     // 2. Saved Wallpapers Gallery
     renderTarget_->PushAxisAlignedClip(galleryAreaRect_, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -488,7 +533,7 @@ void GuiWindow::Render() {
         renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(dropRect, 12.0f, 12.0f), brush_.Get(), 1.5f);
         brush_->SetColor(HexColor(0x9CA3AF));
         constexpr std::wstring_view kEmpty =
-            L"Your VeloDesk library is empty.\nDrag & drop an .mp4 file here or click \"+ Add MP4 Wallpaper\".";
+            L"Th\u01b0 vi\u1ec7n VeloDesk \u0111ang tr\u1ed1ng.\nK\u00e9o-th\u1ea3 file .mp4, .mov ho\u1eb7c c\u1eb7p Live Photo (.heic/.jpg + .mov) v\u00e0o \u0111\u00e2y, ho\u1eb7c b\u1ea5m \"+ Th\u00eam h\u00ecnh n\u1ec1n\".";
         renderTarget_->DrawTextW(
             kEmpty.data(), static_cast<UINT32>(kEmpty.size()),
             smallFormat_.Get(), dropRect, brush_.Get());
@@ -534,6 +579,17 @@ void GuiWindow::Render() {
                 renderTarget_->DrawTextW(kActive.data(), static_cast<UINT32>(kActive.size()), badgeFormat_.Get(), activeTag, brush_.Get());
             }
 
+            if (card.isLivePhoto) {
+                const D2D1_RECT_F liveTag = D2D1::RectF(
+                    card.thumbRect.left + 6.0f, card.thumbRect.bottom - 24.0f,
+                    card.thumbRect.left + 50.0f, card.thumbRect.bottom - 6.0f);
+                brush_->SetColor(HexColor(0x0EA5E9, 0.92f));
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(liveTag, 4.0f, 4.0f), brush_.Get());
+                brush_->SetColor(HexColor(0xFFFFFF));
+                constexpr std::wstring_view kLive = L"LIVE";
+                renderTarget_->DrawTextW(kLive.data(), static_cast<UINT32>(kLive.size()), badgeFormat_.Get(), liveTag, brush_.Get());
+            }
+
             if (isCardHovered) {
                 const bool delHovered = (hoverTarget_ == HitTarget::CardDelete);
                 brush_->SetColor(HexColor(delHovered ? 0xEF4444 : 0x111319, delHovered ? 0.95f : 0.80f));
@@ -570,6 +626,7 @@ void GuiWindow::Render() {
     brush_->SetColor(HexColor(0x262C3B));
     renderTarget_->DrawLine(D2D1::Point2F(0.0f, dockRect_.top), D2D1::Point2F(dipWidth_, dockRect_.top), brush_.Get(), 1.0f);
 
+    // Play/Pause
     const bool playHovered = (hoverTarget_ == HitTarget::PlayPauseBtn);
     brush_->SetColor(HexColor(playHovered ? 0x2D3548 : 0x222836));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(playPauseRect_, 8.0f, 8.0f), brush_.Get());
@@ -579,6 +636,7 @@ void GuiWindow::Render() {
     const wchar_t* playLbl = st.userPaused ? L"\u25B6  Resume" : L"\u23F8  Pause";
     renderTarget_->DrawTextW(playLbl, static_cast<UINT32>(::wcslen(playLbl)), smallFormat_.Get(), playPauseRect_, brush_.Get());
 
+    // Mute
     const bool muteHovered = (hoverTarget_ == HitTarget::MuteBtn);
     brush_->SetColor(HexColor(muteHovered ? 0x2D3548 : (st.muted ? 0x252236 : 0x222836)));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(muteRect_, 8.0f, 8.0f), brush_.Get());
@@ -588,6 +646,17 @@ void GuiWindow::Render() {
     const wchar_t* muteLbl = st.muted ? L"Muted" : L"Sound On";
     renderTarget_->DrawTextW(muteLbl, static_cast<UINT32>(::wcslen(muteLbl)), smallFormat_.Get(), muteRect_, brush_.Get());
 
+    // Aspect Fill/Fit button
+    const bool fillHovered = (hoverTarget_ == HitTarget::FillModeBtn);
+    brush_->SetColor(HexColor(fillHovered ? 0x2D3548 : 0x222836));
+    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(fillModeBtnRect_, 8.0f, 8.0f), brush_.Get());
+    brush_->SetColor(HexColor(0x364057));
+    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(fillModeBtnRect_, 8.0f, 8.0f), brush_.Get(), 1.0f);
+    brush_->SetColor(HexColor(0xF3F4F6));
+    const wchar_t* fillLbl = st.fillModeCrop ? L"Fill (Crop)" : L"Fit (Bars)";
+    renderTarget_->DrawTextW(fillLbl, static_cast<UINT32>(::wcslen(fillLbl)), smallFormat_.Get(), fillModeBtnRect_, brush_.Get());
+
+    // Volume slider
     const float trackCy = (volumeTrackRect_.top + volumeTrackRect_.bottom) * 0.5f;
     const float trackW = volumeTrackRect_.right - volumeTrackRect_.left;
     const float volFrac = static_cast<float>(std::clamp(st.volume, 0.0, 1.0));
@@ -615,6 +684,7 @@ void GuiWindow::Render() {
         D2D1::RectF(volumeTrackRect_.right + 8.0f, volumeTrackRect_.top, volumeTrackRect_.right + 50.0f, volumeTrackRect_.bottom),
         brush_.Get());
 
+    // 4 1-Click Toggles
     DrawToggleSwitch(
         toggleBootRect_,
         L"Instant Boot Service",
@@ -631,10 +701,10 @@ void GuiWindow::Render() {
         st.pauseOnBattery,
         hoverTarget_ == HitTarget::ToggleBatteryPause);
     DrawToggleSwitch(
-        toggleFillRect_,
-        st.fillModeCrop ? L"Aspect: Fill (Crop)" : L"Aspect: Fit (Bars)",
-        st.fillModeCrop,
-        hoverTarget_ == HitTarget::ToggleFillMode);
+        toggleLockSyncRect_,
+        L"\u0110\u1ed3ng b\u1ed9 khung h\u00ecnh \u0111\u1ea7u l\u00ean m\u00e0n h\u00ecnh kh\u00f3a",
+        st.syncLockScreen,
+        hoverTarget_ == HitTarget::ToggleSyncLockScreen);
 
     const HRESULT hr = renderTarget_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -646,14 +716,15 @@ void GuiWindow::Render() {
 GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outCardIdx) const noexcept {
     if (outCardIdx) *outCardIdx = -1;
 
-    if (PointInRect(dipX, dipY, addBtnRect_)) return HitTarget::AddMp4Btn;
+    if (PointInRect(dipX, dipY, addBtnRect_)) return HitTarget::AddBtn;
     if (PointInRect(dipX, dipY, playPauseRect_)) return HitTarget::PlayPauseBtn;
     if (PointInRect(dipX, dipY, muteRect_)) return HitTarget::MuteBtn;
+    if (PointInRect(dipX, dipY, fillModeBtnRect_)) return HitTarget::FillModeBtn;
     if (PointInRect(dipX, dipY, volumeTrackRect_)) return HitTarget::VolumeSlider;
     if (PointInRect(dipX, dipY, toggleBootRect_)) return HitTarget::ToggleInstantBoot;
     if (PointInRect(dipX, dipY, toggleFullscreenRect_)) return HitTarget::ToggleFullscreenPause;
     if (PointInRect(dipX, dipY, toggleBatteryRect_)) return HitTarget::ToggleBatteryPause;
-    if (PointInRect(dipX, dipY, toggleFillRect_)) return HitTarget::ToggleFillMode;
+    if (PointInRect(dipX, dipY, toggleLockSyncRect_)) return HitTarget::ToggleSyncLockScreen;
 
     if (PointInRect(dipX, dipY, galleryAreaRect_)) {
         for (int i = 0; i < static_cast<int>(cards_.size()); ++i) {
@@ -679,34 +750,43 @@ void GuiWindow::UpdateVolumeFromDipX(float dipX) {
     Refresh();
 }
 
-void GuiWindow::OpenMp4PickerDialog() {
+void GuiWindow::OpenMediaPickerDialog() {
     ComPtr<IFileOpenDialog> dlg;
     if (FAILED(::CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
         return;
     }
 
     const COMDLG_FILTERSPEC filters[] = {
-        {L"MP4 Video Files", L"*.mp4;*.m4v;*.mov"},
+        {L"Video & Live Photo (*.mp4;*.mov;*.heic;*.jpg;*.jpeg)", L"*.mp4;*.mov;*.m4v;*.heic;*.jpg;*.jpeg"},
         {L"All Files", L"*.*"}
     };
     dlg->SetFileTypes(ARRAYSIZE(filters), filters);
-    dlg->SetTitle(L"Select Live Wallpaper Video");
+    dlg->SetTitle(L"Ch\u1ecdn Video ho\u1eb7c Live Photo");
 
     DWORD flags = 0;
     if (SUCCEEDED(dlg->GetOptions(&flags))) {
-        dlg->SetOptions(flags | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        dlg->SetOptions(flags | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT);
     }
 
     if (SUCCEEDED(dlg->Show(hwnd_))) {
-        ComPtr<IShellItem> item;
-        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
-            PWSTR filePath = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &filePath)) && filePath) {
-                std::wstring chosen(filePath);
-                ::CoTaskMemFree(filePath);
-                if (callbacks_.onAddMp4) {
-                    callbacks_.onAddMp4(chosen);
+        ComPtr<IShellItemArray> items;
+        if (SUCCEEDED(dlg->GetResults(&items)) && items) {
+            DWORD count = 0;
+            items->GetCount(&count);
+            std::vector<std::wstring> selected;
+            selected.reserve(count);
+            for (DWORD i = 0; i < count; ++i) {
+                ComPtr<IShellItem> item;
+                if (SUCCEEDED(items->GetItemAt(i, &item)) && item) {
+                    PWSTR filePath = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &filePath)) && filePath) {
+                        selected.emplace_back(filePath);
+                        ::CoTaskMemFree(filePath);
+                    }
                 }
+            }
+            if (!selected.empty() && callbacks_.onAddInputs) {
+                callbacks_.onAddInputs(selected);
                 Refresh();
             }
         }
@@ -761,8 +841,8 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = ::MulDiv(740, static_cast<int>(dpi_), 96);
-            mmi->ptMinTrackSize.y = ::MulDiv(520, static_cast<int>(dpi_), 96);
+            mmi->ptMinTrackSize.x = ::MulDiv(780, static_cast<int>(dpi_), 96);
+            mmi->ptMinTrackSize.y = ::MulDiv(540, static_cast<int>(dpi_), 96);
             return 0;
         }
 
@@ -785,6 +865,8 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_TIMER:
             if (wParam == kUiRefreshTimerId && IsVisible()) {
                 Refresh();
+            } else if (wParam == kNoticeTimerId) {
+                ClearNotice();
             }
             return 0;
 
@@ -837,8 +919,8 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             int idx = -1;
             const HitTarget hit = HitTest(dx, dy, &idx);
             switch (hit) {
-                case HitTarget::AddMp4Btn:
-                    OpenMp4PickerDialog();
+                case HitTarget::AddBtn:
+                    OpenMediaPickerDialog();
                     return 0;
                 case HitTarget::Card:
                     if (idx >= 0 && idx < static_cast<int>(cards_.size()) && callbacks_.onSelectWallpaper) {
@@ -860,6 +942,10 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (callbacks_.onToggleMute) callbacks_.onToggleMute();
                     Refresh();
                     return 0;
+                case HitTarget::FillModeBtn:
+                    if (callbacks_.onToggleFillMode) callbacks_.onToggleFillMode();
+                    Refresh();
+                    return 0;
                 case HitTarget::VolumeSlider:
                     draggingVolume_ = true;
                     ::SetCapture(hwnd_);
@@ -877,8 +963,8 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (callbacks_.onTogglePauseBattery) callbacks_.onTogglePauseBattery();
                     Refresh();
                     return 0;
-                case HitTarget::ToggleFillMode:
-                    if (callbacks_.onToggleFillMode) callbacks_.onToggleFillMode();
+                case HitTarget::ToggleSyncLockScreen:
+                    if (callbacks_.onToggleSyncLockScreen) callbacks_.onToggleSyncLockScreen();
                     Refresh();
                     return 0;
                 case HitTarget::None:
@@ -908,24 +994,28 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DROPFILES: {
             HDROP hDrop = reinterpret_cast<HDROP>(wParam);
             const UINT count = ::DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+            std::vector<std::wstring> dropped;
+            dropped.reserve(count);
             for (UINT i = 0; i < count; ++i) {
                 const UINT len = ::DragQueryFileW(hDrop, i, nullptr, 0);
                 if (len > 0) {
                     std::wstring path(len + 1, L'\0');
                     ::DragQueryFileW(hDrop, i, path.data(), len + 1);
                     path.resize(::wcsnlen(path.data(), path.size()));
-                    if (IsSupportedVideoExtension(path) && callbacks_.onAddMp4) {
-                        callbacks_.onAddMp4(path);
+                    if (IsSupportedInputExtension(path)) {
+                        dropped.push_back(std::move(path));
                     }
                 }
             }
             ::DragFinish(hDrop);
-            Refresh();
+            if (!dropped.empty() && callbacks_.onAddInputs) {
+                callbacks_.onAddInputs(dropped);
+                Refresh();
+            }
             return 0;
         }
 
         case WM_CLOSE:
-            // Closing [X] hides GUI to System Tray and frees Direct2D resources while wallpaper keeps running.
             Hide();
             return 0;
 

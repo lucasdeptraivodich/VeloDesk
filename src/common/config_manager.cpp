@@ -305,10 +305,16 @@ private:
             std::string v;
             if (!cur.ParseString(v)) return false;
             item.videoPath = Utf8ToWide(v);
+        } else if (key == "stillImagePath") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            item.stillImagePath = Utf8ToWide(v);
         } else if (key == "thumbPath") {
             std::string v;
             if (!cur.ParseString(v)) return false;
             item.thumbPath = Utf8ToWide(v);
+        } else if (key == "isLivePhoto") {
+            if (!cur.ParseBool(item.isLivePhoto)) return false;
         } else {
             if (!cur.SkipValue()) return false;
         }
@@ -344,7 +350,7 @@ private:
             std::string v;
             if (!cur.ParseString(v)) return false;
             cfg.activeId = Utf8ToWide(v);
-        } else if (key == "activeVideoPath") {
+        } else if (key == "activeVideoPath" || key == "active_video_path") {
             std::string v;
             if (!cur.ParseString(v)) return false;
             cfg.activeVideoPath = Utf8ToWide(v);
@@ -367,6 +373,8 @@ private:
             if (!cur.ParseBool(cfg.pauseOnBattery)) return false;
         } else if (key == "pauseOnLock") {
             if (!cur.ParseBool(cfg.pauseOnLock)) return false;
+        } else if (key == "syncLockScreen") {
+            if (!cur.ParseBool(cfg.syncLockScreen)) return false;
         } else if (key == "library") {
             if (!cur.Consume('[')) return false;
             cfg.library.clear();
@@ -484,6 +492,7 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
         << "  \"pauseOnFullscreen\": " << (config.pauseOnFullscreen ? "true" : "false") << ",\n"
         << "  \"pauseOnBattery\": " << (config.pauseOnBattery ? "true" : "false") << ",\n"
         << "  \"pauseOnLock\": " << (config.pauseOnLock ? "true" : "false") << ",\n"
+        << "  \"syncLockScreen\": " << (config.syncLockScreen ? "true" : "false") << ",\n"
         << "  \"library\": [\n";
 
     for (size_t i = 0; i < config.library.size(); ++i) {
@@ -492,7 +501,9 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
             << "      \"id\": \"" << EscapeJson(WideToUtf8(item.id)) << "\",\n"
             << "      \"name\": \"" << EscapeJson(WideToUtf8(item.name)) << "\",\n"
             << "      \"videoPath\": \"" << EscapeJson(WideToUtf8(item.videoPath)) << "\",\n"
-            << "      \"thumbPath\": \"" << EscapeJson(WideToUtf8(item.thumbPath)) << "\"\n"
+            << "      \"stillImagePath\": \"" << EscapeJson(WideToUtf8(item.stillImagePath)) << "\",\n"
+            << "      \"thumbPath\": \"" << EscapeJson(WideToUtf8(item.thumbPath)) << "\",\n"
+            << "      \"isLivePhoto\": " << (item.isLivePhoto ? "true" : "false") << "\n"
             << "    }" << (i + 1 < config.library.size() ? "," : "") << "\n";
     }
 

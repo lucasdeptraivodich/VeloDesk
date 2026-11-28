@@ -25,8 +25,10 @@
   - Bộ giải mã phần cứng `IMFMediaEngine` + D3D11 tái sử dụng duy nhất 1 `ID3D11Texture2D` render target.
   - Không tạo giao diện Direct2D khi chạy ngầm lúc khởi động; khi bấm `[X]` ẩn xuống khay hệ thống sẽ giải phóng toàn bộ bitmap/render target và xả working set RAM.
   - Tự động tạm dừng về **0% GPU** khi bạn chơi game / mở ứng dụng toàn màn hình, khi khóa máy (`Win + L`), hoặc khi rút sạc dùng pin (tùy chọn).
+- **Hỗ trợ cả Video & Live Photo:** Kéo-thả hoặc chọn `.mp4`, `.mov`, hoặc ảnh Live Photo (`.heic`/`.jpg`/`.jpeg` đi kèm `.mov` trùng tên) trong cùng 1 luồng duy nhất — tự gắn nhãn **LIVE** trên thư viện và tự fallback trích xuất frame nếu máy thiếu codec HEIC.
+- **Đồng bộ cả Màn hình khóa (Lock Screen):** Tự động đặt khung hình đầu tiên (`00:00.000` / ảnh gốc) làm hình nền tĩnh Desktop lẫn **màn hình khóa Windows** (qua C++/WinRT `LockScreen::SetImageFileAsync` chạy nền không gây khựng UI).
 - **Tương thích Windows 10 & Windows 11 (`24H2+`):** Hỗ trợ đầy đủ cả cơ chế `WorkerW` truyền thống lẫn cấu trúc desktop mới của Windows 11 `24H2`/`26H2`.
-- **Giao diện Dark Mode trực quan:** Kéo-thả file `.mp4`, thư viện thumbnail đổi/xóa 1-click, thanh chỉnh âm lượng và khay hệ thống (System Tray).
+- **Giao diện Dark Mode trực quan:** Kéo-thả file `.mp4`/`.mov`/Live Photo, thư viện thumbnail đổi/xóa 1-click, thanh chỉnh âm lượng và khay hệ thống (System Tray).
 
 ---
 

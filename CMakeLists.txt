@@ -81,6 +81,7 @@ target_link_libraries(VeloDesk PRIVATE
     user32.lib
     gdi32.lib
     uuid.lib
+    windowsapp.lib
 )
 
 if(MSVC)

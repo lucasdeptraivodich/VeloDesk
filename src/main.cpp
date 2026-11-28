@@ -12,8 +12,12 @@
 #include <wtsapi32.h>
 
 #include <algorithm>
+#include <cwchar>
+#include <cwctype>
 #include <filesystem>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -47,7 +51,9 @@ struct VeloDeskApp {
     bool batteryPaused = false;
     bool sessionLocked = false;
     bool serviceInstalled = false;
-    bool trimmedAfterPlayback = false;
+    bool trimmedAfterReady = false;
+    bool trimmedAfterAttach = false;
+    int attachPollTicks = 0;
 };
 
 [[nodiscard]] LaunchMode ParseLaunchMode() noexcept {
@@ -102,6 +108,43 @@ void EnablePerMonitorDpiAwareness() noexcept {
     const BOOL ok = ::GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret);
     ::CloseHandle(token);
     return ok && elev.TokenIsElevated != 0;
+}
+
+[[nodiscard]] std::wstring LowerExt(const std::filesystem::path& p) {
+    std::wstring ext = p.extension().wstring();
+    for (wchar_t& c : ext) {
+        c = static_cast<wchar_t>(std::towlower(c));
+    }
+    return ext;
+}
+
+[[nodiscard]] bool IsStillPhotoExt(const std::wstring& ext) noexcept {
+    return ext == L".heic" || ext == L".jpg" || ext == L".jpeg";
+}
+
+[[nodiscard]] bool IsVideoExt(const std::wstring& ext) noexcept {
+    return ext == L".mp4" || ext == L".mov" || ext == L".m4v";
+}
+
+[[nodiscard]] std::filesystem::path FindPairedMovInSameDir(const std::filesystem::path& imagePath) {
+    const std::filesystem::path dir = imagePath.parent_path();
+    const std::wstring targetStem = imagePath.stem().wstring();
+    if (dir.empty() || targetStem.empty()) {
+        return {};
+    }
+
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec || !entry.is_regular_file(ec)) {
+            continue;
+        }
+        const std::filesystem::path candidate = entry.path();
+        if (LowerExt(candidate) == L".mov" &&
+            ::_wcsicmp(candidate.stem().c_str(), targetStem.c_str()) == 0) {
+            return candidate;
+        }
+    }
+    return {};
 }
 
 void UpdateEffectivePlayback(VeloDeskApp& app) {
@@ -162,7 +205,9 @@ void EnsureEngineStartedAndLoad(VeloDeskApp& app, bool allowPrewarmOnly) {
             !app.batteryPaused &&
             !app.sessionLocked;
 
-        app.trimmedAfterPlayback = false;
+        app.trimmedAfterReady = false;
+        app.trimmedAfterAttach = false;
+        app.attachPollTicks = 0;
         static_cast<void>(app.player.LoadSource(
             app.config.activeVideoPath,
             app.config.muted,
@@ -186,14 +231,16 @@ void ActivateWallpaperItem(VeloDeskApp& app, const velodesk::WallpaperItem& item
     app.config.userPaused = false;
     velodesk::ConfigManager::Save(app.config);
 
-    // Save/sync full-resolution first frame to cached_first_frame.jpg for SystemParametersInfoW continuity.
+    // Prepare full-resolution cached_first_frame.jpg (preferring Live Photo still image if available),
+    // then apply Desktop & Lock Screen asynchronously on a detached background thread.
     const std::filesystem::path fullResPath = velodesk::ConfigManager::GetCachedWallpaperPath();
     if (std::filesystem::exists(item.videoPath)) {
         std::wstring err;
-        if (velodesk::ExtractFirstFrameToJpeg(item.videoPath, fullResPath.wstring(), 0, 0.92f, &err)) {
-            static_cast<void>(velodesk::ApplyDesktopWallpaper(fullResPath.wstring()));
+        if (velodesk::ExtractWallpaperPreviewToJpeg(
+                item.stillImagePath, item.videoPath, fullResPath.wstring(), 0, 0.92f, &err)) {
+            velodesk::ApplyDesktopWallpaper(fullResPath.wstring(), app.config.syncLockScreen);
         } else if (!item.thumbPath.empty() && std::filesystem::exists(item.thumbPath)) {
-            static_cast<void>(velodesk::ApplyDesktopWallpaper(item.thumbPath));
+            velodesk::ApplyDesktopWallpaper(item.thumbPath, app.config.syncLockScreen);
         }
     }
 
@@ -204,43 +251,89 @@ void ActivateWallpaperItem(VeloDeskApp& app, const velodesk::WallpaperItem& item
     app.gui.Refresh();
 }
 
-void AddMp4ToLibraryAndActivate(VeloDeskApp& app, const std::wstring& videoPath) {
-    std::error_code ec;
-    const std::filesystem::path absPath = std::filesystem::absolute(videoPath, ec);
-    if (!std::filesystem::exists(absPath, ec) || std::filesystem::is_directory(absPath, ec)) {
-        return;
+void ProcessDroppedOrPickedInputs(VeloDeskApp& app, const std::vector<std::wstring>& rawPaths) {
+    // Prioritize still photos (.heic/.jpg/.jpeg) before videos (.mov/.mp4) so dropping a
+    // Live Photo pair together preserves its LIVE metadata rather than treating .mov standalone.
+    std::vector<std::filesystem::path> ordered;
+    ordered.reserve(rawPaths.size());
+    for (const auto& p : rawPaths) {
+        ordered.emplace_back(p);
     }
-
-    const std::wstring id = velodesk::ConfigManager::MakeWallpaperId(absPath.wstring());
-    const std::filesystem::path thumbPath = velodesk::ConfigManager::GetLibraryDir() / (id + L".jpg");
-
-    // Extract 320px scaled thumbnail into %LocalAppData%\VeloDesk\library\ to minimize RAM usage.
-    std::wstring err;
-    if (!velodesk::ExtractFirstFrameToJpeg(absPath.wstring(), thumbPath.wstring(), 320, 0.86f, &err)) {
-        ::MessageBoxW(
-            app.gui.hwnd(),
-            (L"Could not decode first frame from video:\n" + err).c_str(),
-            L"VeloDesk",
-            MB_ICONERROR | MB_OK);
-        return;
-    }
-
-    velodesk::WallpaperItem item;
-    item.id = id;
-    item.name = absPath.stem().wstring();
-    item.videoPath = absPath.wstring();
-    item.thumbPath = thumbPath.wstring();
-
-    auto it = std::find_if(app.config.library.begin(), app.config.library.end(), [&](const auto& existing) {
-        return existing.id == id;
+    std::stable_sort(ordered.begin(), ordered.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
+        return IsStillPhotoExt(LowerExt(a)) && !IsStillPhotoExt(LowerExt(b));
     });
-    if (it != app.config.library.end()) {
-        *it = item;
-    } else {
-        app.config.library.insert(app.config.library.begin(), item);
+
+    std::unordered_set<std::wstring> batchResolvedIds;
+    std::vector<velodesk::WallpaperItem> addedItems;
+    bool hadMissingLiveMov = false;
+
+    for (const auto& inputPath : ordered) {
+        std::error_code ec;
+        const std::filesystem::path absInput = std::filesystem::absolute(inputPath, ec);
+        if (!std::filesystem::exists(absInput, ec) || std::filesystem::is_directory(absInput, ec)) {
+            continue;
+        }
+
+        const std::wstring ext = LowerExt(absInput);
+        std::filesystem::path resolvedVideo;
+        std::filesystem::path resolvedStill;
+        bool isLivePhoto = false;
+
+        if (IsVideoExt(ext)) {
+            resolvedVideo = absInput;
+        } else if (IsStillPhotoExt(ext)) {
+            const std::filesystem::path pairedMov = FindPairedMovInSameDir(absInput);
+            if (pairedMov.empty()) {
+                hadMissingLiveMov = true;
+                continue;
+            }
+            resolvedVideo = std::filesystem::absolute(pairedMov, ec);
+            resolvedStill = absInput;
+            isLivePhoto = true;
+        } else {
+            continue;
+        }
+
+        const std::wstring id = velodesk::ConfigManager::MakeWallpaperId(resolvedVideo.wstring());
+        if (!batchResolvedIds.insert(id).second) {
+            continue;
+        }
+
+        const std::filesystem::path thumbPath = velodesk::ConfigManager::GetLibraryDir() / (id + L".jpg");
+
+        // Extract 320px thumbnail (trying WIC on original still image first, falling back to IMFSourceReader).
+        std::wstring err;
+        if (!velodesk::ExtractWallpaperPreviewToJpeg(
+                resolvedStill.wstring(), resolvedVideo.wstring(), thumbPath.wstring(), 320, 0.86f, &err)) {
+            app.gui.SetNotice(L"Kh\u00f4ng th\u1ec3 \u0111\u1ecdc video: " + err);
+            continue;
+        }
+
+        velodesk::WallpaperItem item;
+        item.id = id;
+        item.name = resolvedVideo.stem().wstring();
+        item.videoPath = resolvedVideo.wstring();
+        item.stillImagePath = resolvedStill.wstring();
+        item.thumbPath = thumbPath.wstring();
+        item.isLivePhoto = isLivePhoto;
+
+        auto it = std::find_if(app.config.library.begin(), app.config.library.end(), [&](const auto& existing) {
+            return existing.id == id;
+        });
+        if (it != app.config.library.end()) {
+            *it = item;
+        } else {
+            app.config.library.insert(app.config.library.begin(), item);
+        }
+        addedItems.push_back(std::move(item));
     }
 
-    ActivateWallpaperItem(app, item);
+    if (!addedItems.empty()) {
+        app.gui.ClearNotice();
+        ActivateWallpaperItem(app, addedItems.back());
+    } else if (hadMissingLiveMov) {
+        app.gui.SetNotice(L"File \u1ea3nh n\u00e0y kh\u00f4ng c\u00f3 video .MOV Live Photo \u0111i k\u00e8m");
+    }
 }
 
 void DeleteWallpaperFromLibrary(VeloDeskApp& app, const std::wstring& id) {
@@ -326,9 +419,12 @@ void RunHealthAndPowerChecks(VeloDeskApp& app) {
             static_cast<void>(app.player.Resize(w, h));
         }
 
-        // Trim temporary initialization buffers once playback has started steadily.
-        if (!app.trimmedAfterPlayback && app.surfaceInfo.attached && app.player.IsReady()) {
-            app.trimmedAfterPlayback = true;
+        if (!app.trimmedAfterReady && app.player.IsReady()) {
+            app.trimmedAfterReady = true;
+            velodesk::TrimProcessWorkingSet();
+        }
+        if (!app.trimmedAfterAttach && app.surfaceInfo.attached && app.player.IsReady()) {
+            app.trimmedAfterAttach = true;
             velodesk::TrimProcessWorkingSet();
         }
     }
@@ -375,6 +471,9 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     ::KillTimer(hwnd, kAttachTimerId);
                     UpdateEffectivePlayback(*app);
                     app->gui.Refresh();
+                } else if (++app->attachPollTicks == 2000) {
+                    // After 10s of 5ms polling, step down to 100ms if desktop shell isn't running.
+                    ::SetTimer(hwnd, kAttachTimerId, 100, nullptr);
                 }
             } else if (wParam == kHealthTimerId) {
                 RunHealthAndPowerChecks(*app);
@@ -428,7 +527,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
-    // 1. Check command-line mode first for unified single-binary dispatch.
+    // 1. Unified single-binary entry dispatch.
     const LaunchMode mode = ParseLaunchMode();
     if (mode == LaunchMode::WindowsService) {
         return velodesk::RunAsWindowsService();
@@ -442,7 +541,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     const bool isAutostart = (mode == LaunchMode::AutostartBackground);
 
-    // Elevate immediately for zero-latency GPU pre-warming and 5ms desktop attach loop.
     ::SetPriorityClass(::GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     EnablePerMonitorDpiAwareness();
 
@@ -496,7 +594,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     ::WTSRegisterSessionNotification(app.controlHwnd, NOTIFY_FOR_THIS_SESSION);
 
-    // 3. GPU pre-warming before entering the message loop (and 5ms attach timer if explorer isn't ready yet).
+    // 3. Strict Fast-Path: read pre-resolved activeVideoPath directly, pre-warm GPU, and attach via 5ms loop.
     if (!app.config.activeVideoPath.empty() && std::filesystem::exists(app.config.activeVideoPath)) {
         EnsureEngineStartedAndLoad(app, true);
     }
@@ -523,12 +621,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     app.tray.Create(app.controlHwnd, hInstance, std::move(trayCbs));
 
     velodesk::GuiCallbacks guiCbs;
-    guiCbs.onAddMp4 = [&app](const std::wstring& path) { AddMp4ToLibraryAndActivate(app, path); };
+    guiCbs.onAddInputs = [&app](const std::vector<std::wstring>& paths) { ProcessDroppedOrPickedInputs(app, paths); };
     guiCbs.onSelectWallpaper = [&app](const std::wstring& id) {
         auto it = std::find_if(app.config.library.begin(), app.config.library.end(), [&](const auto& item) {
             return item.id == id;
         });
         if (it != app.config.library.end()) {
+            app.gui.ClearNotice();
             ActivateWallpaperItem(app, *it);
         }
     };
@@ -566,6 +665,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         velodesk::ConfigManager::Save(app.config);
         RunHealthAndPowerChecks(app);
     };
+    guiCbs.onToggleSyncLockScreen = [&app]() {
+        app.config.syncLockScreen = !app.config.syncLockScreen;
+        velodesk::ConfigManager::Save(app.config);
+        if (app.config.syncLockScreen && !app.config.activeVideoPath.empty()) {
+            const std::filesystem::path fullResPath = velodesk::ConfigManager::GetCachedWallpaperPath();
+            if (std::filesystem::exists(fullResPath)) {
+                velodesk::ApplyDesktopWallpaper(fullResPath.wstring(), true);
+            } else if (!app.config.activeThumbPath.empty() && std::filesystem::exists(app.config.activeThumbPath)) {
+                velodesk::ApplyDesktopWallpaper(app.config.activeThumbPath, true);
+            }
+        }
+    };
     guiCbs.onToggleFillMode = [&app]() {
         app.config.fillModeCrop = !app.config.fillModeCrop;
         velodesk::ConfigManager::Save(app.config);
@@ -589,11 +700,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         st.fillModeCrop = app.config.fillModeCrop;
         st.pauseOnFullscreen = app.config.pauseOnFullscreen;
         st.pauseOnBattery = app.config.pauseOnBattery;
+        st.syncLockScreen = app.config.syncLockScreen;
         st.serviceInstalled = app.serviceInstalled;
         return st;
     };
 
-    // Lazy-load GUI: in --autostart mode, do NOT create GUI HWND, D2D render target, or load thumbnails.
     app.gui.Initialize(hInstance, std::move(guiCbs));
     if (!isAutostart) {
         app.gui.Show();

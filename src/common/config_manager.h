@@ -10,7 +10,9 @@ struct WallpaperItem {
     std::wstring id;
     std::wstring name;
     std::wstring videoPath;
+    std::wstring stillImagePath;
     std::wstring thumbPath;
+    bool isLivePhoto = false;
 };
 
 struct AppConfig {
@@ -25,6 +27,7 @@ struct AppConfig {
     bool pauseOnFullscreen = true;
     bool pauseOnBattery = false;
     bool pauseOnLock = true;
+    bool syncLockScreen = true;
 
     std::vector<WallpaperItem> library;
 };
@@ -37,13 +40,12 @@ public:
     [[nodiscard]] static std::filesystem::path GetConfigPath();
 
     /**
-     * @brief Generates a stable unique identifier for a video file path.
+     * @brief Generates a stable unique identifier for a resolved video file path.
      */
     [[nodiscard]] static std::wstring MakeWallpaperId(const std::wstring& videoPath);
 
     /**
      * @brief Loads configuration & gallery items from %LocalAppData%\VeloDesk\config.json.
-     *        Creates directory structure if absent.
      */
     static bool Load(AppConfig& outConfig, std::wstring* outError = nullptr);
 

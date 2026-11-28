@@ -27,11 +27,12 @@ struct RuntimeStatus {
     bool fillModeCrop = true;
     bool pauseOnFullscreen = true;
     bool pauseOnBattery = false;
+    bool syncLockScreen = true;
     bool serviceInstalled = false;
 };
 
 struct GuiCallbacks {
-    std::function<void(const std::wstring& videoPath)> onAddMp4;
+    std::function<void(const std::vector<std::wstring>& paths)> onAddInputs;
     std::function<void(const std::wstring& wallpaperId)> onSelectWallpaper;
     std::function<void(const std::wstring& wallpaperId)> onDeleteWallpaper;
     std::function<void()> onTogglePlayPause;
@@ -40,6 +41,7 @@ struct GuiCallbacks {
     std::function<void()> onToggleInstantBootService;
     std::function<void()> onTogglePauseFullscreen;
     std::function<void()> onTogglePauseBattery;
+    std::function<void()> onToggleSyncLockScreen;
     std::function<void()> onToggleFillMode;
     std::function<void()> onGuiHidden;
     std::function<AppConfig()> queryConfig;
@@ -48,8 +50,8 @@ struct GuiCallbacks {
 
 /**
  * @brief Lazy-loaded hardware-accelerated Direct2D dark-mode GUI.
- *        Does not allocate HWND, Direct2D factories, or thumbnail bitmaps in --autostart
- *        until Show() is invoked, and releases all GPU/D2D resources on Hide() ([X] -> Tray).
+ *        Supports unified MP4/MOV + Live Photo (.heic/.jpg + .mov) drop/picker,
+ *        LIVE badge thumbnails, and 1-click Lock Screen sync toggle.
  */
 class GuiWindow final {
 public:
@@ -64,6 +66,8 @@ public:
     void Show();
     void Hide();
     void Refresh();
+    void SetNotice(const std::wstring& text);
+    void ClearNotice();
 
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }
     [[nodiscard]] bool IsVisible() const noexcept;
@@ -71,16 +75,17 @@ public:
 private:
     enum class HitTarget {
         None = 0,
-        AddMp4Btn,
+        AddBtn,
         Card,
         CardDelete,
         PlayPauseBtn,
         MuteBtn,
+        FillModeBtn,
         VolumeSlider,
         ToggleInstantBoot,
         ToggleFullscreenPause,
         ToggleBatteryPause,
-        ToggleFillMode
+        ToggleSyncLockScreen
     };
 
     struct CardLayout {
@@ -92,6 +97,7 @@ private:
         std::wstring name;
         std::wstring thumbPath;
         bool active = false;
+        bool isLivePhoto = false;
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -113,7 +119,7 @@ private:
 
     HitTarget HitTest(float dipX, float dipY, int* outCardIdx = nullptr) const noexcept;
     void UpdateVolumeFromDipX(float dipX);
-    void OpenMp4PickerDialog();
+    void OpenMediaPickerDialog();
 
     HINSTANCE hInstance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -131,14 +137,15 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> subtitleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> sectionFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> bodyFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> switchFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> smallFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> badgeFormat_;
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> thumbCache_;
 
-    float dipWidth_ = 920.0f;
-    float dipHeight_ = 640.0f;
+    float dipWidth_ = 1020.0f;
+    float dipHeight_ = 660.0f;
     float scrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;
 
@@ -147,13 +154,15 @@ private:
     D2D1_RECT_F dockRect_{};
     D2D1_RECT_F playPauseRect_{};
     D2D1_RECT_F muteRect_{};
+    D2D1_RECT_F fillModeBtnRect_{};
     D2D1_RECT_F volumeTrackRect_{};
     D2D1_RECT_F toggleBootRect_{};
     D2D1_RECT_F toggleFullscreenRect_{};
     D2D1_RECT_F toggleBatteryRect_{};
-    D2D1_RECT_F toggleFillRect_{};
+    D2D1_RECT_F toggleLockSyncRect_{};
     std::vector<CardLayout> cards_;
 
+    std::wstring noticeText_;
     HitTarget hoverTarget_ = HitTarget::None;
     int hoverCardIdx_ = -1;
     bool draggingVolume_ = false;
