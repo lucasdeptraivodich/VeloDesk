@@ -30,6 +30,8 @@ inline constexpr wchar_t kAppExeName[] = L"VeloDesk.exe";
 
 inline constexpr UINT WM_VELODESK_SHOW_GUI = WM_APP + 10;
 inline constexpr UINT WM_VELODESK_LOCKSYNC_RESULT = WM_APP + 11;
+inline constexpr UINT WM_VELODESK_IMPORT_RESULT = WM_APP + 12;
+inline constexpr UINT WM_VELODESK_SERVICE_TOGGLED = WM_APP + 13;
 
 /**
  * @brief RAII guard for COM apartment initialization.

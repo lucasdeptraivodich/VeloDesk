@@ -38,6 +38,8 @@ public:
         bool startPlaying,
         std::wstring* outError = nullptr);
 
+    void ClearSource();
+
     [[nodiscard]] bool Resize(UINT width, UINT height);
 
     void SetPaused(bool paused);

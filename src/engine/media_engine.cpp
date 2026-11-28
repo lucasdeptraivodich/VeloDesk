@@ -422,6 +422,28 @@ bool MediaEnginePlayer::LoadSource(
     return true;
 }
 
+void MediaEnginePlayer::ClearSource() {
+    paused_.store(true, std::memory_order_release);
+    mediaReady_.store(false, std::memory_order_release);
+    mediaError_.store(false, std::memory_order_release);
+    prewarmFramePending_.store(false, std::memory_order_release);
+
+    {
+        std::lock_guard lock(engineMutex_);
+        videoWidth_ = 0;
+        videoHeight_ = 0;
+        if (mediaEngine_) {
+            mediaEngine_->SetAutoPlay(FALSE);
+            mediaEngine_->Pause();
+            mediaEngine_->SetSource(nullptr);
+        }
+    }
+
+    if (wakeEvent_) {
+        ::SetEvent(wakeEvent_);
+    }
+}
+
 bool MediaEnginePlayer::Resize(UINT width, UINT height) {
     const UINT newW = std::max(1u, width);
     const UINT newH = std::max(1u, height);
@@ -516,6 +538,7 @@ void MediaEnginePlayer::OnMediaEngineEvent(DWORD event) {
             }
             break;
         case MF_MEDIA_ENGINE_EVENT_ERROR:
+            mediaReady_.store(false, std::memory_order_release);
             mediaError_.store(true, std::memory_order_release);
             if (wakeEvent_) {
                 ::SetEvent(wakeEvent_);
@@ -611,8 +634,12 @@ void MediaEnginePlayer::RenderThreadMain() {
             }
         }
 
-        if (paused_.load(std::memory_order_acquire)) {
-            if (prewarmFramePending_.load(std::memory_order_acquire) && mediaReady_.load(std::memory_order_acquire)) {
+        const bool isPaused = paused_.load(std::memory_order_acquire);
+        const bool isReady = mediaReady_.load(std::memory_order_acquire);
+        const bool isErrored = mediaError_.load(std::memory_order_acquire);
+
+        if (isPaused || !isReady || isErrored) {
+            if (isPaused && prewarmFramePending_.load(std::memory_order_acquire) && isReady && !isErrored) {
                 std::lock_guard lock(engineMutex_);
                 LONGLONG pts = 0;
                 if (mediaEngine_ && mediaEngine_->OnVideoStreamTick(&pts) == S_OK) {

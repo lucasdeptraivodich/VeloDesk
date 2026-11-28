@@ -16,6 +16,7 @@ namespace velodesk {
 
 struct RuntimeStatus {
     bool hasActiveWallpaper = false;
+    bool activeFileMissing = false;
     bool mediaReady = false;
     bool mediaError = false;
     bool userPaused = false;
@@ -46,6 +47,7 @@ struct GuiCallbacks {
     std::function<void()> onGuiHidden;
     std::function<AppConfig()> queryConfig;
     std::function<RuntimeStatus()> queryStatus;
+    std::function<bool(const std::wstring& wallpaperId)> isWallpaperMissing;
 };
 
 /**
@@ -98,6 +100,7 @@ private:
         std::wstring thumbPath;
         bool active = false;
         bool isLivePhoto = false;
+        bool isFileMissing = false;
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

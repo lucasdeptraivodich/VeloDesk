@@ -378,6 +378,7 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
         cl.thumbPath = cfg.library[static_cast<size_t>(i)].thumbPath;
         cl.isLivePhoto = cfg.library[static_cast<size_t>(i)].isLivePhoto;
         cl.active = (!cfg.activeId.empty() && cfg.library[static_cast<size_t>(i)].id == cfg.activeId);
+        cl.isFileMissing = callbacks_.isWallpaperMissing ? callbacks_.isWallpaperMissing(cl.id) : false;
         cards_.push_back(std::move(cl));
     }
 
@@ -479,6 +480,9 @@ void GuiWindow::Render() {
     if (!st.hasActiveWallpaper) {
         badgeText = L"NO VIDEO";
         badgeHex = 0x374151;
+    } else if (st.activeFileMissing) {
+        badgeText = L"MISSING FILE";
+        badgeHex = 0xDC2626;
     } else if (st.mediaError) {
         badgeText = L"ERROR";
         badgeHex = 0xDC2626;
@@ -588,6 +592,17 @@ void GuiWindow::Render() {
                 brush_->SetColor(HexColor(0xFFFFFF));
                 constexpr std::wstring_view kLive = L"LIVE";
                 renderTarget_->DrawTextW(kLive.data(), static_cast<UINT32>(kLive.size()), badgeFormat_.Get(), liveTag, brush_.Get());
+            }
+
+            if (card.isFileMissing) {
+                const D2D1_RECT_F missTag = D2D1::RectF(
+                    card.thumbRect.right - 68.0f, card.thumbRect.bottom - 24.0f,
+                    card.thumbRect.right - 6.0f, card.thumbRect.bottom - 6.0f);
+                brush_->SetColor(HexColor(0xDC2626, 0.94f));
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(missTag, 4.0f, 4.0f), brush_.Get());
+                brush_->SetColor(HexColor(0xFFFFFF));
+                constexpr std::wstring_view kMissing = L"MISSING";
+                renderTarget_->DrawTextW(kMissing.data(), static_cast<UINT32>(kMissing.size()), badgeFormat_.Get(), missTag, brush_.Get());
             }
 
             if (isCardHovered) {

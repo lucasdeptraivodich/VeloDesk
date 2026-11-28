@@ -652,76 +652,15 @@ void PostLockSyncResult(
 
 }  // namespace
 
-bool ApplyDesktopWallpaper(
-    const std::wstring& imagePath,
-    bool syncLockScreen,
-    std::wstring* outError,
-    HWND notifyHwnd,
-    const std::wstring& wallpaperId,
-    bool userInitiated) {
-
-    if (imagePath.empty() || !std::filesystem::exists(imagePath)) {
-        if (outError) *outError = L"Wallpaper image not found: " + imagePath;
-        return false;
-    }
-
-    const std::wstring absPath = NormalizeAbsPath(imagePath);
-    const uint64_t seq = g_wallpaperApplySeq.fetch_add(1, std::memory_order_acq_rel) + 1;
-
-    // Run both SystemParametersInfoW and C++/WinRT LockScreen sync asynchronously
-    // on a detached background thread so UI interaction remains instantaneous without any hitch.
-    std::thread([absPath, syncLockScreen, seq, notifyHwnd, wallpaperId, userInitiated]() {
-        std::lock_guard lock(g_wallpaperApplyMutex);
-        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
-            return;
-        }
-
-        ::SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            const_cast<LPWSTR>(absPath.c_str()),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-
-        if (syncLockScreen && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
-            bool ok = false;
-            std::wstring lockErr;
-            {
-                WinRtApartmentGuard winrtGuard;
-                if (winrtGuard.initialized) {
-                    ok = ApplyLockScreenImageWinRt(absPath, seq, lockErr);
-                } else {
-                    lockErr = winrtGuard.error;
-                }
-            }
-            if (g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
-                PostLockSyncResult(notifyHwnd, wallpaperId, ok, userInitiated, std::move(lockErr));
-            }
-        }
-
-        TrimProcessWorkingSet();
-    }).detach();
-
-    return true;
-}
-
-void SyncLockScreenForWallpaperAsync(
-    const std::wstring& wallpaperId,
-    const std::wstring& stillImagePath,
-    const std::wstring& videoPath,
-    const std::wstring& cachedImagePath,
-    bool onlyIfNeeded,
-    bool allowRegenerateCache,
-    bool userInitiated,
-    HWND notifyHwnd) {
-
-    if (cachedImagePath.empty()) {
+void ApplyWallpaperFromSourceAsync(WallpaperApplyRequest request) {
+    if (request.cachedImagePath.empty()) {
         return;
     }
 
-    const std::wstring absCachePath = NormalizeAbsPath(cachedImagePath);
+    const std::wstring absCachePath = NormalizeAbsPath(request.cachedImagePath);
     const uint64_t seq = g_wallpaperApplySeq.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-    std::thread([wallpaperId, stillImagePath, videoPath, absCachePath, onlyIfNeeded, allowRegenerateCache, userInitiated, notifyHwnd, seq]() {
+    std::thread([request = std::move(request), absCachePath, seq]() {
         std::lock_guard lock(g_wallpaperApplyMutex);
         if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
             return;
@@ -734,11 +673,12 @@ void SyncLockScreenForWallpaperAsync(
         bool regeneratedCache = false;
         std::wstring extractErr;
 
-        if ((!cacheValid || allowRegenerateCache) &&
-            !videoPath.empty() &&
-            std::filesystem::exists(videoPath, ec)) {
+        if ((!cacheValid || request.regenerateCache) &&
+            !request.videoPath.empty() &&
+            std::filesystem::exists(request.videoPath, ec)) {
             std::wstring tempErr;
-            if (ExtractWallpaperPreviewToJpeg(stillImagePath, videoPath, absCachePath, 0, 0.92f, &tempErr)) {
+            if (ExtractWallpaperPreviewToJpeg(
+                    request.stillImagePath, request.videoPath, absCachePath, 0, 0.92f, &tempErr)) {
                 cacheValid = true;
                 regeneratedCache = true;
             } else if (!cacheValid) {
@@ -750,41 +690,64 @@ void SyncLockScreenForWallpaperAsync(
             return;
         }
 
-        if (!cacheValid) {
-            if (extractErr.empty()) {
-                extractErr = L"Cached first-frame image not found: " + absCachePath;
+        std::wstring applyTargetPath;
+        if (regeneratedCache || cacheValid) {
+            applyTargetPath = absCachePath;
+        } else if (!request.fallbackThumbPath.empty() && std::filesystem::exists(request.fallbackThumbPath, ec)) {
+            applyTargetPath = NormalizeAbsPath(request.fallbackThumbPath);
+        }
+
+        if (applyTargetPath.empty()) {
+            if (request.syncLockScreen) {
+                if (extractErr.empty()) {
+                    extractErr = L"Cached first-frame image not found: " + absCachePath;
+                }
+                PostLockSyncResult(
+                    request.notifyHwnd,
+                    request.wallpaperId,
+                    false,
+                    request.userInitiated,
+                    std::move(extractErr));
             }
-            PostLockSyncResult(notifyHwnd, wallpaperId, false, userInitiated, std::move(extractErr));
             TrimProcessWorkingSet();
             return;
         }
 
-        if (regeneratedCache) {
+        if (request.alwaysApplyDesktop || regeneratedCache) {
             ::SystemParametersInfoW(
                 SPI_SETDESKWALLPAPER,
                 0,
-                const_cast<LPWSTR>(absCachePath.c_str()),
+                const_cast<LPWSTR>(applyTargetPath.c_str()),
                 SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
         }
 
-        bool needApply = true;
-        bool ok = false;
-        std::wstring lockErr;
-        {
-            WinRtApartmentGuard winrtGuard;
-            if (!winrtGuard.initialized) {
-                lockErr = winrtGuard.error;
-            } else {
-                if (onlyIfNeeded && !regeneratedCache && IsLockScreenPointingTo(absCachePath)) {
-                    needApply = false;
+        if (request.syncLockScreen && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+            bool needApply = true;
+            bool ok = false;
+            std::wstring lockErr;
+            {
+                WinRtApartmentGuard winrtGuard;
+                if (!winrtGuard.initialized) {
+                    lockErr = winrtGuard.error;
                 } else {
-                    ok = ApplyLockScreenImageWinRt(absCachePath, seq, lockErr);
+                    if (request.onlyIfLockTargetDiffers &&
+                        !regeneratedCache &&
+                        IsLockScreenPointingTo(applyTargetPath)) {
+                        needApply = false;
+                    } else {
+                        ok = ApplyLockScreenImageWinRt(applyTargetPath, seq, lockErr);
+                    }
                 }
             }
-        }
 
-        if (needApply && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
-            PostLockSyncResult(notifyHwnd, wallpaperId, ok, userInitiated, std::move(lockErr));
+            if (needApply && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+                PostLockSyncResult(
+                    request.notifyHwnd,
+                    request.wallpaperId,
+                    ok,
+                    request.userInitiated,
+                    std::move(lockErr));
+            }
         }
 
         TrimProcessWorkingSet();
