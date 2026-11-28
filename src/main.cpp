@@ -15,6 +15,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -224,10 +225,61 @@ void EnsureEngineStartedAndLoad(VeloDeskApp& app, bool allowPrewarmOnly) {
     UpdateEffectivePlayback(app);
 }
 
+const velodesk::WallpaperItem* FindActiveLibraryItem(const VeloDeskApp& app) noexcept {
+    if (app.config.activeId.empty()) {
+        return nullptr;
+    }
+    for (const auto& item : app.config.library) {
+        if (item.id == app.config.activeId) {
+            return &item;
+        }
+    }
+    return nullptr;
+}
+
+void ScheduleLockScreenSync(
+    VeloDeskApp& app,
+    bool onlyIfNeeded,
+    bool allowRegenerateCache,
+    bool userInitiated) {
+
+    if (!app.config.syncLockScreen || app.config.activeVideoPath.empty()) {
+        return;
+    }
+    const velodesk::WallpaperItem* activeItem = FindActiveLibraryItem(app);
+    const std::wstring stillPath = activeItem ? activeItem->stillImagePath : std::wstring{};
+    const std::filesystem::path fullResPath = velodesk::ConfigManager::GetCachedWallpaperPath();
+
+    velodesk::SyncLockScreenForWallpaperAsync(
+        app.config.activeId,
+        stillPath,
+        app.config.activeVideoPath,
+        fullResPath.wstring(),
+        onlyIfNeeded,
+        allowRegenerateCache,
+        userInitiated,
+        app.controlHwnd);
+}
+
+void OpenControlGui(VeloDeskApp& app) {
+    app.gui.Show();
+    if (app.config.syncLockScreen && !app.config.activeVideoPath.empty()) {
+        const bool idMatches =
+            !app.config.activeId.empty() &&
+            (app.config.syncedLockWallpaperId == app.config.activeId);
+        ScheduleLockScreenSync(
+            app,
+            /*onlyIfNeeded=*/idMatches,
+            /*allowRegenerateCache=*/!idMatches,
+            /*userInitiated=*/false);
+    }
+}
+
 void ActivateWallpaperItem(VeloDeskApp& app, const velodesk::WallpaperItem& item) {
     app.config.activeId = item.id;
     app.config.activeVideoPath = item.videoPath;
     app.config.activeThumbPath = item.thumbPath;
+    app.config.syncedLockWallpaperId.clear();
     app.config.userPaused = false;
     velodesk::ConfigManager::Save(app.config);
 
@@ -238,9 +290,11 @@ void ActivateWallpaperItem(VeloDeskApp& app, const velodesk::WallpaperItem& item
         std::wstring err;
         if (velodesk::ExtractWallpaperPreviewToJpeg(
                 item.stillImagePath, item.videoPath, fullResPath.wstring(), 0, 0.92f, &err)) {
-            velodesk::ApplyDesktopWallpaper(fullResPath.wstring(), app.config.syncLockScreen);
+            velodesk::ApplyDesktopWallpaper(
+                fullResPath.wstring(), app.config.syncLockScreen, nullptr, app.controlHwnd, item.id, false);
         } else if (!item.thumbPath.empty() && std::filesystem::exists(item.thumbPath)) {
-            velodesk::ApplyDesktopWallpaper(item.thumbPath, app.config.syncLockScreen);
+            velodesk::ApplyDesktopWallpaper(
+                item.thumbPath, app.config.syncLockScreen, nullptr, app.controlHwnd, item.id, false);
         }
     }
 
@@ -360,6 +414,7 @@ void DeleteWallpaperFromLibrary(VeloDeskApp& app, const std::wstring& id) {
         app.config.activeId.clear();
         app.config.activeVideoPath.clear();
         app.config.activeThumbPath.clear();
+        app.config.syncedLockWallpaperId.clear();
         UpdateEffectivePlayback(app);
     }
 
@@ -504,13 +559,44 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return TRUE;
 
         case velodesk::WM_VELODESK_SHOW_GUI:
-            app->gui.Show();
+            OpenControlGui(*app);
             return 1;
 
-        case WM_DESTROY:
+        case velodesk::WM_VELODESK_LOCKSYNC_RESULT: {
+            std::unique_ptr<velodesk::LockSyncResultPayload> result(
+                reinterpret_cast<velodesk::LockSyncResultPayload*>(lParam));
+            if (!result || !app->config.syncLockScreen) {
+                return 0;
+            }
+            if (result->succeeded) {
+                if (!result->wallpaperId.empty() &&
+                    result->wallpaperId == app->config.activeId &&
+                    app->config.syncedLockWallpaperId != result->wallpaperId) {
+                    app->config.syncedLockWallpaperId = result->wallpaperId;
+                    velodesk::ConfigManager::Save(app->config);
+                }
+                if (result->userInitiated) {
+                    app->gui.SetNotice(L"\u0110\u00e3 \u0111\u1ed3ng b\u1ed9 khung h\u00ecnh \u0111\u1ea7u l\u00ean m\u00e0n h\u00ecnh kh\u00f3a!");
+                }
+            } else if (!result->error.empty()) {
+                app->gui.SetNotice(L"L\u1ed7i \u0111\u1ed3ng b\u1ed9 m\u00e0n h\u00ecnh kh\u00f3a: " + result->error);
+            }
+            return 0;
+        }
+
+        case WM_DESTROY: {
             ::KillTimer(hwnd, kAttachTimerId);
             ::KillTimer(hwnd, kHealthTimerId);
             ::WTSUnRegisterSessionNotification(hwnd);
+            MSG drainMsg{};
+            while (::PeekMessageW(
+                       &drainMsg,
+                       hwnd,
+                       velodesk::WM_VELODESK_LOCKSYNC_RESULT,
+                       velodesk::WM_VELODESK_LOCKSYNC_RESULT,
+                       PM_REMOVE)) {
+                delete reinterpret_cast<velodesk::LockSyncResultPayload*>(drainMsg.lParam);
+            }
             app->tray.Destroy();
             app->gui.Destroy();
             app->player.Shutdown();
@@ -518,6 +604,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             app->engineInitialized = false;
             ::PostQuitMessage(0);
             return 0;
+        }
 
         default:
             return ::DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -600,7 +687,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     }
 
     velodesk::TrayCallbacks trayCbs;
-    trayCbs.onOpenGui = [&app]() { app.gui.Show(); };
+    trayCbs.onOpenGui = [&app]() { OpenControlGui(app); };
     trayCbs.onTogglePause = [&app]() {
         app.config.userPaused = !app.config.userPaused;
         velodesk::ConfigManager::Save(app.config);
@@ -667,14 +754,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     };
     guiCbs.onToggleSyncLockScreen = [&app]() {
         app.config.syncLockScreen = !app.config.syncLockScreen;
+        app.config.syncedLockWallpaperId.clear();
         velodesk::ConfigManager::Save(app.config);
-        if (app.config.syncLockScreen && !app.config.activeVideoPath.empty()) {
-            const std::filesystem::path fullResPath = velodesk::ConfigManager::GetCachedWallpaperPath();
-            if (std::filesystem::exists(fullResPath)) {
-                velodesk::ApplyDesktopWallpaper(fullResPath.wstring(), true);
-            } else if (!app.config.activeThumbPath.empty() && std::filesystem::exists(app.config.activeThumbPath)) {
-                velodesk::ApplyDesktopWallpaper(app.config.activeThumbPath, true);
-            }
+        if (!app.config.syncLockScreen) {
+            app.gui.ClearNotice();
+            return;
+        }
+        if (!app.config.activeVideoPath.empty()) {
+            app.gui.SetNotice(L"\u0110ang \u0111\u1ed3ng b\u1ed9 khung h\u00ecnh \u0111\u1ea7u l\u00ean m\u00e0n h\u00ecnh kh\u00f3a...");
+            ScheduleLockScreenSync(
+                app,
+                /*onlyIfNeeded=*/false,
+                /*allowRegenerateCache=*/true,
+                /*userInitiated=*/true);
         }
     };
     guiCbs.onToggleFillMode = [&app]() {
@@ -707,7 +799,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     app.gui.Initialize(hInstance, std::move(guiCbs));
     if (!isAutostart) {
-        app.gui.Show();
+        OpenControlGui(app);
     } else {
         velodesk::TrimProcessWorkingSet();
     }

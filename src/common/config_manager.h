@@ -19,6 +19,7 @@ struct AppConfig {
     std::wstring activeId;
     std::wstring activeVideoPath;
     std::wstring activeThumbPath;
+    std::wstring syncedLockWallpaperId;
 
     bool muted = true;
     double volume = 0.50;

@@ -41,14 +41,45 @@ namespace velodesk {
     float jpegQuality = 0.90f,
     std::wstring* outError = nullptr);
 
+struct LockSyncResultPayload {
+    std::wstring wallpaperId;
+    bool succeeded = false;
+    bool userInitiated = false;
+    std::wstring error;
+};
+
 /**
  * @brief Applies imagePath asynchronously on a background thread to both:
  *        - Windows Desktop static wallpaper (SystemParametersInfoW)
- *        - Windows Lock Screen (C++/WinRT LockScreen::SetImageFileAsync) when syncLockScreen is true.
+ *        - Windows Lock Screen (C++/WinRT LockScreen::SetImageFileAsync with SetImageStreamAsync fallback)
+ *          when syncLockScreen is true.
+ *        When syncLockScreen is true and notifyHwnd is valid, posts WM_VELODESK_LOCKSYNC_RESULT
+ *        carrying a heap-allocated LockSyncResultPayload* in lParam.
  */
 bool ApplyDesktopWallpaper(
     const std::wstring& imagePath,
     bool syncLockScreen = false,
-    std::wstring* outError = nullptr);
+    std::wstring* outError = nullptr,
+    HWND notifyHwnd = nullptr,
+    const std::wstring& wallpaperId = {},
+    bool userInitiated = false);
+
+/**
+ * @brief Asynchronously verifies and/or synchronizes the Windows Lock Screen on a background thread
+ *        without blocking startup or GUI threads.
+ * @param onlyIfNeeded When true, skips updating if cachedImagePath exists and Windows
+ *                     LockScreen::OriginalImageFile already points to it.
+ * @param allowRegenerateCache When true, extracts cachedImagePath from stillImagePath/videoPath
+ *                             on the background thread if needed before syncing Lock Screen.
+ */
+void SyncLockScreenForWallpaperAsync(
+    const std::wstring& wallpaperId,
+    const std::wstring& stillImagePath,
+    const std::wstring& videoPath,
+    const std::wstring& cachedImagePath,
+    bool onlyIfNeeded,
+    bool allowRegenerateCache,
+    bool userInitiated,
+    HWND notifyHwnd);
 
 }  // namespace velodesk

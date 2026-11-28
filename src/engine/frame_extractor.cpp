@@ -9,13 +9,16 @@
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Storage.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.UserProfile.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -54,12 +57,20 @@ struct BufferLock1DGuard final {
 
 struct WinRtApartmentGuard final {
     bool initialized = false;
+    std::wstring error;
     WinRtApartmentGuard() noexcept {
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             initialized = true;
+        } catch (const winrt::hresult_error& e) {
+            error = L"WinRT init_apartment: " + FormatHResult(static_cast<HRESULT>(e.code()));
+            if (!e.message().empty()) {
+                error += L" (";
+                error += e.message().c_str();
+                error += L")";
+            }
         } catch (...) {
-            initialized = false;
+            error = L"WinRT init_apartment failed.";
         }
     }
     ~WinRtApartmentGuard() {
@@ -518,21 +529,147 @@ bool ExtractWallpaperPreviewToJpeg(
     return ExtractFirstFrameToJpeg(videoPath, outputJpegPath, maxWidth, jpegQuality, outError);
 }
 
-bool ApplyDesktopWallpaper(const std::wstring& imagePath, bool syncLockScreen, std::wstring* outError) {
+namespace {
+
+[[nodiscard]] std::wstring NormalizeAbsPath(const std::wstring& path) {
+    if (path.empty()) return {};
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::absolute(path, ec);
+    p.make_preferred();
+    return p.empty() ? path : p.wstring();
+}
+
+void PostLockSyncResult(
+    HWND notifyHwnd,
+    std::wstring wallpaperId,
+    bool succeeded,
+    bool userInitiated,
+    std::wstring error) {
+
+    if (!notifyHwnd || !::IsWindow(notifyHwnd)) {
+        return;
+    }
+    auto payload = std::make_unique<LockSyncResultPayload>();
+    payload->wallpaperId = std::move(wallpaperId);
+    payload->succeeded = succeeded;
+    payload->userInitiated = userInitiated;
+    payload->error = std::move(error);
+
+    if (::PostMessageW(
+            notifyHwnd,
+            WM_VELODESK_LOCKSYNC_RESULT,
+            0,
+            reinterpret_cast<LPARAM>(payload.get()))) {
+        payload.release();
+    }
+}
+
+[[nodiscard]] bool IsLockScreenPointingTo(const std::wstring& expectedAbsPath) {
+    try {
+        const auto uri = winrt::Windows::System::UserProfile::LockScreen::OriginalImageFile();
+        if (!uri) {
+            return false;
+        }
+        const std::wstring rawUri = uri.AbsoluteUri().c_str();
+        wchar_t localPath[MAX_PATH * 4]{};
+        DWORD len = ARRAYSIZE(localPath);
+        if (FAILED(::PathCreateFromUrlW(rawUri.c_str(), localPath, &len, 0))) {
+            return false;
+        }
+        std::error_code ec;
+        if (std::filesystem::equivalent(
+                std::filesystem::path(localPath),
+                std::filesystem::path(expectedAbsPath),
+                ec)) {
+            return true;
+        }
+        return ::_wcsicmp(localPath, expectedAbsPath.c_str()) == 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] bool ApplyLockScreenImageWinRt(
+    const std::wstring& absPath,
+    uint64_t seq,
+    std::wstring& outError) {
+
+    auto formatWinRtErr = [](const wchar_t* stage, const winrt::hresult_error& e) -> std::wstring {
+        std::wstring msg = std::wstring(stage) + L": " + FormatHResult(static_cast<HRESULT>(e.code()));
+        if (!e.message().empty()) {
+            msg += L" (";
+            msg += e.message().c_str();
+            msg += L")";
+        }
+        return msg;
+    };
+
+    try {
+        const auto storageFile =
+            winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(absPath).get();
+        if (!storageFile) {
+            outError = L"StorageFile::GetFileFromPathAsync returned null.";
+            return false;
+        }
+        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
+            return true;
+        }
+
+        try {
+            winrt::Windows::System::UserProfile::LockScreen::SetImageFileAsync(storageFile).get();
+            return true;
+        } catch (const winrt::hresult_error& fileErr) {
+            if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
+                return true;
+            }
+            // Fallback to stream API if file-based activation hits a Windows sharing/broker quirk.
+            try {
+                const auto stream =
+                    storageFile.OpenAsync(winrt::Windows::Storage::FileAccessMode::Read).get();
+                if (stream && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+                    winrt::Windows::System::UserProfile::LockScreen::SetImageStreamAsync(stream).get();
+                    return true;
+                }
+            } catch (const winrt::hresult_error& streamErr) {
+                outError = formatWinRtErr(L"LockScreen::SetImageStreamAsync", streamErr);
+                return false;
+            }
+            outError = formatWinRtErr(L"LockScreen::SetImageFileAsync", fileErr);
+            return false;
+        }
+    } catch (const winrt::hresult_error& e) {
+        outError = formatWinRtErr(L"StorageFile::GetFileFromPathAsync", e);
+        return false;
+    } catch (const std::exception& ex) {
+        outError = L"LockScreen exception: " + Utf8ToWide(ex.what());
+        return false;
+    } catch (...) {
+        outError = L"LockScreen sync failed with an unknown exception.";
+        return false;
+    }
+}
+
+}  // namespace
+
+bool ApplyDesktopWallpaper(
+    const std::wstring& imagePath,
+    bool syncLockScreen,
+    std::wstring* outError,
+    HWND notifyHwnd,
+    const std::wstring& wallpaperId,
+    bool userInitiated) {
+
     if (imagePath.empty() || !std::filesystem::exists(imagePath)) {
         if (outError) *outError = L"Wallpaper image not found: " + imagePath;
         return false;
     }
 
-    std::error_code ec;
-    std::filesystem::path absPathObj = std::filesystem::absolute(imagePath, ec);
-    absPathObj.make_preferred();
-    const std::wstring absPath = absPathObj.empty() ? imagePath : absPathObj.wstring();
+    const std::wstring absPath = NormalizeAbsPath(imagePath);
     const uint64_t seq = g_wallpaperApplySeq.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-    // Run both SystemParametersInfoW and C++/WinRT LockScreen::SetImageFileAsync asynchronously
+    // Run both SystemParametersInfoW and C++/WinRT LockScreen sync asynchronously
     // on a detached background thread so UI interaction remains instantaneous without any hitch.
-    std::thread([absPath, syncLockScreen, seq]() {
+    std::thread([absPath, syncLockScreen, seq, notifyHwnd, wallpaperId, userInitiated]() {
         std::lock_guard lock(g_wallpaperApplyMutex);
         if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
             return;
@@ -545,17 +682,18 @@ bool ApplyDesktopWallpaper(const std::wstring& imagePath, bool syncLockScreen, s
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
 
         if (syncLockScreen && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
-            WinRtApartmentGuard winrtGuard;
-            if (winrtGuard.initialized) {
-                try {
-                    const auto storageFile =
-                        winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(absPath).get();
-                    if (storageFile && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
-                        winrt::Windows::System::UserProfile::LockScreen::SetImageFileAsync(storageFile).get();
-                    }
-                } catch (...) {
-                    // Ignore LockScreen policy/permission errors cleanly on restricted systems.
+            bool ok = false;
+            std::wstring lockErr;
+            {
+                WinRtApartmentGuard winrtGuard;
+                if (winrtGuard.initialized) {
+                    ok = ApplyLockScreenImageWinRt(absPath, seq, lockErr);
+                } else {
+                    lockErr = winrtGuard.error;
                 }
+            }
+            if (g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+                PostLockSyncResult(notifyHwnd, wallpaperId, ok, userInitiated, std::move(lockErr));
             }
         }
 
@@ -563,6 +701,94 @@ bool ApplyDesktopWallpaper(const std::wstring& imagePath, bool syncLockScreen, s
     }).detach();
 
     return true;
+}
+
+void SyncLockScreenForWallpaperAsync(
+    const std::wstring& wallpaperId,
+    const std::wstring& stillImagePath,
+    const std::wstring& videoPath,
+    const std::wstring& cachedImagePath,
+    bool onlyIfNeeded,
+    bool allowRegenerateCache,
+    bool userInitiated,
+    HWND notifyHwnd) {
+
+    if (cachedImagePath.empty()) {
+        return;
+    }
+
+    const std::wstring absCachePath = NormalizeAbsPath(cachedImagePath);
+    const uint64_t seq = g_wallpaperApplySeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    std::thread([wallpaperId, stillImagePath, videoPath, absCachePath, onlyIfNeeded, allowRegenerateCache, userInitiated, notifyHwnd, seq]() {
+        std::lock_guard lock(g_wallpaperApplyMutex);
+        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
+            return;
+        }
+
+        std::error_code ec;
+        bool cacheValid =
+            std::filesystem::exists(absCachePath, ec) &&
+            std::filesystem::file_size(absCachePath, ec) > 0;
+        bool regeneratedCache = false;
+        std::wstring extractErr;
+
+        if ((!cacheValid || userInitiated) &&
+            allowRegenerateCache &&
+            !videoPath.empty() &&
+            std::filesystem::exists(videoPath, ec)) {
+            std::wstring tempErr;
+            if (ExtractWallpaperPreviewToJpeg(stillImagePath, videoPath, absCachePath, 0, 0.92f, &tempErr)) {
+                cacheValid = true;
+                regeneratedCache = true;
+            } else if (!cacheValid) {
+                extractErr = std::move(tempErr);
+            }
+        }
+
+        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
+            return;
+        }
+
+        if (!cacheValid) {
+            if (extractErr.empty()) {
+                extractErr = L"Cached first-frame image not found: " + absCachePath;
+            }
+            PostLockSyncResult(notifyHwnd, wallpaperId, false, userInitiated, std::move(extractErr));
+            TrimProcessWorkingSet();
+            return;
+        }
+
+        if (regeneratedCache) {
+            ::SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                const_cast<LPWSTR>(absCachePath.c_str()),
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        }
+
+        bool needApply = true;
+        bool ok = false;
+        std::wstring lockErr;
+        {
+            WinRtApartmentGuard winrtGuard;
+            if (!winrtGuard.initialized) {
+                lockErr = winrtGuard.error;
+            } else {
+                if (onlyIfNeeded && !regeneratedCache && IsLockScreenPointingTo(absCachePath)) {
+                    needApply = false;
+                } else {
+                    ok = ApplyLockScreenImageWinRt(absCachePath, seq, lockErr);
+                }
+            }
+        }
+
+        if (needApply && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+            PostLockSyncResult(notifyHwnd, wallpaperId, ok, userInitiated, std::move(lockErr));
+        }
+
+        TrimProcessWorkingSet();
+    }).detach();
 }
 
 }  // namespace velodesk

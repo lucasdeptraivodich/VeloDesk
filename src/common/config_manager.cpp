@@ -358,6 +358,10 @@ private:
             std::string v;
             if (!cur.ParseString(v)) return false;
             cfg.activeThumbPath = Utf8ToWide(v);
+        } else if (key == "syncedLockWallpaperId") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            cfg.syncedLockWallpaperId = Utf8ToWide(v);
         } else if (key == "muted") {
             if (!cur.ParseBool(cfg.muted)) return false;
         } else if (key == "volume") {
@@ -485,6 +489,7 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
         << "  \"activeId\": \"" << EscapeJson(WideToUtf8(config.activeId)) << "\",\n"
         << "  \"activeVideoPath\": \"" << EscapeJson(WideToUtf8(config.activeVideoPath)) << "\",\n"
         << "  \"activeThumbPath\": \"" << EscapeJson(WideToUtf8(config.activeThumbPath)) << "\",\n"
+        << "  \"syncedLockWallpaperId\": \"" << EscapeJson(WideToUtf8(config.syncedLockWallpaperId)) << "\",\n"
         << "  \"muted\": " << (config.muted ? "true" : "false") << ",\n"
         << "  \"volume\": " << std::clamp(config.volume, 0.0, 1.0) << ",\n"
         << "  \"userPaused\": " << (config.userPaused ? "true" : "false") << ",\n"
